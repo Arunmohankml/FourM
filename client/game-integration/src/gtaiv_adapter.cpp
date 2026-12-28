@@ -834,7 +834,17 @@ void GTAIVAdapter::ApplyEarlyPatches() {
         VirtualProtect(pUserPauseW2, 5, oldProt, &oldProt);
         ++pausePatches;
     }
-    AdapterLog("[Adapter] Disabled CTimer::m_UserPause freeze (" + std::to_string(pausePatches) + "/2 early patches applied)");
+    // 0x021392: je +0x10 -> nop; nop (never pause game simulation when window loses focus in windowed mode)
+    auto* pUnfocusPause = reinterpret_cast<uint8_t*>(base + 0x021392);
+    if (pUnfocusPause[-6] == 0x38 && pUnfocusPause[-5] == 0x1D &&
+        pUnfocusPause[0] == 0x74 && pUnfocusPause[1] == 0x10 &&
+        VirtualProtect(pUnfocusPause, 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        pUnfocusPause[0] = 0x90;
+        pUnfocusPause[1] = 0x90;
+        VirtualProtect(pUnfocusPause, 2, oldProt, &oldProt);
+        ++pausePatches;
+    }
+    AdapterLog("[Adapter] Disabled CTimer::m_UserPause freeze (" + std::to_string(pausePatches) + "/3 early patches applied)");
 
     // Keep 3D world rendering live on non-Map menu pages (hooked in InstallHooks at 0x63B4AC),
     // and make native menu backdrop + containers transparent dark instead of solid black.
@@ -2963,8 +2973,8 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
         ::SetFocus(g_gameHwnd);
         return true;
     }
-    // If our own WebView2 NUI overlay took focus, do NOT pass deactivation to GTA IV
-    // (otherwise GTA IV freezes thinking it lost focus until Alt-Tab/Win+D restores it).
+    // Keep GTA IV running live when switching to other windows (Chrome, ChatGPT, etc.) in windowed mode.
+    // Still release ClipCursor and our custom cursors, and let minimize (Win+D / SIZE_MINIMIZED) pass through.
     if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wParam) ||
         (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)) {
         HWND targetHwnd = (msg == WM_KILLFOCUS) ? reinterpret_cast<HWND>(wParam)
@@ -2977,12 +2987,16 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             ClipCursor(nullptr);
             return true;
         }
+        showPlayerList_ = false;
+        ClipCursor(nullptr);
+        while (g_nuiCursorAdjust > 0) { ShowCursor(FALSE); --g_nuiCursorAdjust; }
+        while (g_menuCursorAdjust > 0) { ShowCursor(FALSE); --g_menuCursorAdjust; }
+        if (g_gameHwnd && !IsIconic(g_gameHwnd)) {
+            return true;
+        }
+        return false;
     }
-    // The game and D3D must receive activation messages to release and
-    // restore their own input and display resources.
-    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wParam) ||
-        (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) ||
-        (msg == WM_SIZE && wParam == SIZE_MINIMIZED)) {
+    if (msg == WM_SIZE && wParam == SIZE_MINIMIZED) {
         showPlayerList_ = false;
         ClipCursor(nullptr);
         while (g_nuiCursorAdjust > 0) { ShowCursor(FALSE); --g_nuiCursorAdjust; }
