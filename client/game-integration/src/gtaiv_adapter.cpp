@@ -1365,6 +1365,25 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 if (InvokeNativeRet<int>(ResolveNative(0x3E251ADE), 0, ped)) snap.moveFlags |= PMF_RAGDOLL;
                 if (InvokeNativeRet<int>(ResolveNative(0x68855BE7), 0, ped)) snap.moveFlags |= PMF_MELEE;
+                HWND fgCap = GetForegroundWindow();
+                HWND rootCap = g_gameHwnd ? GetAncestor(g_gameHwnd, GA_ROOT) : nullptr;
+                bool capFgInput = g_gameHwnd && (fgCap == g_gameHwnd || (rootCap && fgCap == rootCap)) &&
+                                  !IsInputCaptured() && !nuiMouseActive_ && !scriptMenuActive_ && !menuOpen_;
+                if (!localInCarNow && !localDeadNow && !(snap.moveFlags & (PMF_RAGDOLL | PMF_SWIMMING))) {
+                    bool spaceDown = capFgInput && ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
+                    if (spaceDown && !prevSpaceKey_) {
+                        localJumpPressedUntilMs_ = nowMs + 220;
+                    }
+                    prevSpaceKey_ = spaceDown;
+                    if (nowMs < localJumpPressedUntilMs_ && !(snap.moveFlags & PMF_FALLING)) {
+                        snap.moveFlags |= PMF_JUMPING;
+                    }
+                    if (weapon <= 3 && capFgInput && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) {
+                        snap.moveFlags |= PMF_MELEE;
+                    }
+                } else {
+                    prevSpaceKey_ = false;
+                }
                 auto playing = ResolveNative(0x673E4CD2);
                 auto captureClip = [&](const ScriptClip& c) {
                     if (!InvokeNativeRet<int>(playing,0,ped,c.group,c.name)) return false;
@@ -1398,7 +1417,12 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 if (!snap.animNameHash)
                     for (const auto& c : clips) if (captureClip(c)) break;
-                snap.moveFlags |= Gait(std::hypot(snap.velocity.x, snap.velocity.y), cachedLocalState_.moveFlags);
+                uint16_t gait = Gait(std::hypot(snap.velocity.x, snap.velocity.y), cachedLocalState_.moveFlags);
+                if (capFgInput && !localInCarNow && std::hypot(snap.velocity.x, snap.velocity.y) > 1.05f &&
+                    (((GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0))) {
+                    gait = std::hypot(snap.velocity.x, snap.velocity.y) > 3.6f ? PMF_SPRINTING : PMF_RUNNING;
+                }
+                snap.moveFlags |= gait;
 
                 constexpr float radians = 3.14159265f / 180.f;
                 float yaw = h*radians, pitch = 0.f;
@@ -1539,6 +1563,30 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     fKeyProtectUntilMs_ = 0;
                 }
 
+                auto requestVehicleNetSync = [&](uint32_t carHandle) {
+                    if (!vehExists(carHandle)) return;
+                    if (localCarToNetId_.find(carHandle) != localCarToNetId_.end()) return;
+                    if (requestedCarHandles_.find(carHandle) != requestedCarHandles_.end() || hasPendingVehCreate_) return;
+                    requestedCarHandles_[carHandle] = 1;
+                    if (fnSetCarMission) InvokeNativeVoid(fnSetCarMission, carHandle);
+                    uint32_t cModel = DEFAULT_VEHICLE_MODEL;
+                    if (fnGetCarModel) InvokeNativeVoid(fnGetCarModel, carHandle, reinterpret_cast<uint32_t>(&cModel));
+                    pendingVehCreate_ = VehicleStateSnapshot{};
+                    pendingVehCreate_.modelHash = cModel;
+                    pendingVehCreate_.position = {x, y, z};
+                    pendingVehCreate_.rotation = {0.0f, 0.0f, h};
+                    ReadFullVehicleSnapshot(*this, carHandle, nowMs, pendingVehCreate_);
+                    pendingVehLocalHandle_ = carHandle;
+                    hasPendingVehCreate_ = true;
+                    char lbuf[192];
+                    std::snprintf(lbuf, sizeof(lbuf),
+                                  "[Adapter] Registered car handle=%u model=0x%08X colors=(%u,%u,%u,%u) for net sync",
+                                  carHandle, cModel,
+                                  pendingVehCreate_.colorPrimary, pendingVehCreate_.colorSecondary,
+                                  pendingVehCreate_.colorExtra1, pendingVehCreate_.colorExtra2);
+                    AdapterLog(lbuf);
+                };
+
                 // While getting into a vehicle, attach vehicleId + seatIndex immediately so remote clients play the entry animation in sync.
                 if (!inAnyCarNow && (snap.moveFlags & PMF_ENTERING_VEH) != 0 && fnGetCarUsing) {
                     uint32_t entCar = 0;
@@ -1559,7 +1607,9 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                     if (vehExists(entCar)) {
                         auto carIt = localCarToNetId_.find(entCar);
-                        if (carIt != localCarToNetId_.end()) {
+                        if (carIt == localCarToNetId_.end()) {
+                            requestVehicleNetSync(entCar);
+                        } else {
                             snap.vehicleId = carIt->second;
                             if (pendingPassVeh_ == entCar && pendingPassSeat_ >= 0) {
                                 snap.seatIndex = static_cast<int8_t>(pendingPassSeat_ + 1);
@@ -1646,25 +1696,8 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                                     hasPrevLocalVehRot_ = false;
                                 }
                             }
-                        } else if (snap.seatIndex == 0 && requestedCarHandles_.find(carHandle) == requestedCarHandles_.end() && !hasPendingVehCreate_) {
-                            requestedCarHandles_[carHandle] = 1;
-                            if (fnSetCarMission) InvokeNativeVoid(fnSetCarMission, carHandle);
-                            uint32_t cModel = DEFAULT_VEHICLE_MODEL;
-                            if (fnGetCarModel) InvokeNativeVoid(fnGetCarModel, carHandle, reinterpret_cast<uint32_t>(&cModel));
-                            pendingVehCreate_ = VehicleStateSnapshot{};
-                            pendingVehCreate_.modelHash = cModel;
-                            pendingVehCreate_.position = {x, y, z};
-                            pendingVehCreate_.rotation = {0.0f, 0.0f, h};
-                            ReadFullVehicleSnapshot(*this, carHandle, nowMs, pendingVehCreate_);
-                            pendingVehLocalHandle_ = carHandle;
-                            hasPendingVehCreate_ = true;
-                            char lbuf[192];
-                            std::snprintf(lbuf, sizeof(lbuf),
-                                          "[Adapter] Entered unregistered car handle=%u model=0x%08X colors=(%u,%u,%u,%u), requesting net sync",
-                                          carHandle, cModel,
-                                          pendingVehCreate_.colorPrimary, pendingVehCreate_.colorSecondary,
-                                          pendingVehCreate_.colorExtra1, pendingVehCreate_.colorExtra2);
-                            AdapterLog(lbuf);
+                        } else if (snap.seatIndex == 0) {
+                            requestVehicleNetSync(carHandle);
                         }
                     } else {
                         hasPrevLocalVehRot_ = false;
@@ -1729,6 +1762,14 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         if (!health || health > 10000) return;
         lastLocalContactMs_ = now;
         InvokeNativeVoid(damage, contactPed, amount, uint32_t(0));
+        uint32_t postHealth = health;
+        InvokeNativeVoid(getHealth, contactPed, &postHealth);
+        if (postHealth >= health) {
+            if (auto setHp = ResolveNative(HASH_SET_CHAR_HEALTH)) {
+                int nextHp = std::max(0, static_cast<int>(health) - amount);
+                InvokeNativeVoid(setHp, contactPed, nextHp);
+            }
+        }
         if (knockdown && health > uint32_t(amount)) {
             InvokeNativeVoid(ResolveNative(0x1A0F56C5), contactPed, 100, 1000, 0, 1, 1, 0);
             InvokeNativeVoid(ResolveNative(HASH_SET_CHAR_VELOCITY), contactPed,
@@ -2134,11 +2175,13 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     if (auto fnNoDrag = ResolveNative(HASH_SET_CHAR_CANT_DRAG_OUT)) {
                         InvokeNativeVoid(fnNoDrag, rp.nativeHandle, uint32_t(1));
                     }
+                    rp.exitHoldUntilMs = 0;
                     bool targetInVeh = (rp.targetState.moveFlags & PMF_IN_VEHICLE) != 0;
                     bool targetEntering = (rp.targetState.moveFlags & PMF_ENTERING_VEH) != 0;
                     bool isGettingInNow = (fnGettingInCar && InvokeNativeRet<int>(fnGettingInCar, 0, rp.nativeHandle) != 0);
                     if (targetEntering && !targetInVeh) {
-                        inSyncedVehicle = isGettingInNow;
+                        if (isGettingInNow) rp.enteringHoldUntilMs = nowMs + 600;
+                        inSyncedVehicle = isGettingInNow || (nowMs < rp.enteringHoldUntilMs);
                     }
                     if (!seatedInExactSeat && (seatChanged || nowMs >= rp.nextSeatTryMs)) {
                         bool isGettingIn = isGettingInNow;
@@ -2149,12 +2192,16 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                             auto enterDriver = ResolveNative(0x5BF03315);
                             if (isGettingIn) {
                                 rp.nextSeatTryMs = nowMs + 450;
-                            } else if ((seatChanged || targetEntering) && enterDriver && offset.LengthSq() < 56.f &&
+                                rp.enteringHoldUntilMs = nowMs + 600;
+                                inSyncedVehicle = true;
+                            } else if ((seatChanged || targetEntering) && enterDriver && offset.LengthSq() < 64.f &&
                                        vit->second.targetState.velocity.LengthSq() < 6.25f) {
-                                rp.nextSeatTryMs = nowMs + 3200;
+                                rp.nextSeatTryMs = nowMs + 3400;
+                                rp.enteringHoldUntilMs = nowMs + 3400;
                                 rp.drive = {};
                                 if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
-                                InvokeNativeVoid(enterDriver, rp.nativeHandle, vhHandle, uint32_t(3500));
+                                rp.wasMoving = false;
+                                InvokeNativeVoid(enterDriver, rp.nativeHandle, vhHandle, uint32_t(8000));
                                 inSyncedVehicle = true;
                             } else if (targetInVeh) {
                                 rp.nextSeatTryMs = nowMs + 450;
@@ -2174,14 +2221,19 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                                 float dy = vit->second.targetState.position.y - pedY;
                                 float dist = std::sqrt(dx * dx + dy * dy);
                                 auto fnTaskPass = ResolveNative(HASH_TASK_ENTER_CAR_PASS);
-                                if (!seatedInCar && (seatChanged || targetEntering) && dist < 7.5f && vit->second.targetState.velocity.Length() < 2.5f && fnTaskPass && !isGettingIn) {
-                                    rp.nextSeatTryMs = nowMs + 3200;
+                                if (isGettingIn) {
+                                    rp.nextSeatTryMs = nowMs + 450;
+                                    rp.enteringHoldUntilMs = nowMs + 600;
+                                    inSyncedVehicle = true;
+                                } else if (!seatedInCar && (seatChanged || targetEntering) && dist < 8.0f && vit->second.targetState.velocity.Length() < 2.5f && fnTaskPass) {
+                                    rp.nextSeatTryMs = nowMs + 3400;
+                                    rp.enteringHoldUntilMs = nowMs + 3400;
                                     rp.drive = {};
                                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                                     rp.wasMoving = false;
-                                    InvokeNativeVoid(fnTaskPass, rp.nativeHandle, vhHandle, uint32_t(3500), passSeat);
+                                    InvokeNativeVoid(fnTaskPass, rp.nativeHandle, vhHandle, uint32_t(8000), passSeat);
                                     inSyncedVehicle = true;
-                                } else if (targetInVeh && !isGettingIn && fnWarpPassenger) {
+                                } else if (targetInVeh && fnWarpPassenger) {
                                     rp.nextSeatTryMs = nowMs + 450;
                                     rp.drive = {};
                                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
@@ -2197,12 +2249,30 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                 }
             } else {
-                if (rp.lastVehicleId != INVALID_ENTITY_ID ||
-                    (fnIsInAnyCar && InvokeNativeRet<int>(fnIsInAnyCar, 0, rp.nativeHandle) != 0)) {
-                    if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
-                    if (fnWarpFromCar) InvokeNativeVoid(fnWarpFromCar, rp.nativeHandle, rp.targetState.position.x, rp.targetState.position.y, groundZ);
-                    rp.lastVehicleId = INVALID_ENTITY_ID;
-                    rp.lastSeatIndex = -1;
+                rp.enteringHoldUntilMs = 0;
+                bool stillInCar = (fnIsInAnyCar && InvokeNativeRet<int>(fnIsInAnyCar, 0, rp.nativeHandle) != 0);
+                if (rp.lastVehicleId != INVALID_ENTITY_ID || stillInCar) {
+                    if (stillInCar) {
+                        if (rp.exitHoldUntilMs == 0) {
+                            rp.exitHoldUntilMs = nowMs + 2000;
+                            if (auto fnLeave = ResolveNative(0x1114089D)) {
+                                InvokeNativeVoid(fnLeave, rp.nativeHandle);
+                            }
+                        }
+                        if (nowMs < rp.exitHoldUntilMs) {
+                            inSyncedVehicle = true;
+                        } else {
+                            if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                            if (fnWarpFromCar) InvokeNativeVoid(fnWarpFromCar, rp.nativeHandle, rp.targetState.position.x, rp.targetState.position.y, groundZ);
+                            rp.exitHoldUntilMs = 0;
+                            rp.lastVehicleId = INVALID_ENTITY_ID;
+                            rp.lastSeatIndex = -1;
+                        }
+                    } else {
+                        rp.exitHoldUntilMs = 0;
+                        rp.lastVehicleId = INVALID_ENTITY_ID;
+                        rp.lastSeatIndex = -1;
+                    }
                 }
             }
 
@@ -2228,7 +2298,16 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     else InvokeNativeVoid(fnSetCharCoords, rp.nativeHandle,
                         rp.targetState.position.x, rp.targetState.position.y, groundZ);
                 }
-                if (command.jump && fnTaskJump) InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(0));
+                auto fnPedInAir = ResolveNative(HASH_IS_CHAR_IN_AIR);
+                bool pedInAirNow = (fnPedInAir && InvokeNativeRet<int>(fnPedInAir, 0, rp.nativeHandle) != 0);
+                if (command.jump && fnTaskJump && !pedInAirNow && nowMs >= rp.nextJumpTryMs) {
+                    if (rp.wasMoving && fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                    InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(1));
+                    rp.nextJumpTryMs = nowMs + 350;
+                    rp.wasMoving = false;
+                } else if (pedInAirNow && fnTaskJump) {
+                    InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(0));
+                }
                 bool crouch = (rp.targetState.moveFlags & PMF_CROUCHING) != 0;
                 if (crouch != rp.wasCrouching) {
                     rp.wasCrouching = crouch;
@@ -2298,33 +2377,46 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     nowMs >= rp.nextMeleeFallbackMs && rp.targetState.weaponHash <= 3) {
                     const char* mGrp = rp.targetState.weaponHash == 3 ? "melee_knife_core" :
                                        rp.targetState.weaponHash > 0 ? "melee_baseball_core" : "melee_player_unarmed";
-                    const char* mName = rp.targetState.weaponHash == 3 ? "med_swipe_start_a" : "hook_l";
+                    rp.meleeToggle = !rp.meleeToggle;
+                    const char* mName = rp.targetState.weaponHash == 3
+                                            ? (rp.meleeToggle ? "med_swipe_start_a" : "med_swipe_start_b")
+                                            : (rp.meleeToggle ? "hook_l" : "hook_r");
                     if (!InvokeNativeRet<int>(ResolveNative(0x1D3F681D), 0, mGrp)) {
                         InvokeNativeVoid(ResolveNative(0x65F874DE), mGrp);
                     } else {
                         InvokeNativeVoid(ResolveNative(0x75533E74), rp.nativeHandle, mName, mGrp, 8.0f, 0, 0);
-                        rp.nextMeleeFallbackMs = nowMs + 420;
+                        rp.nextMeleeFallbackMs = nowMs + 380;
                     }
                 }
-                if (!clip && command.move && fnGoStraight) {
+                bool meleePlaying = ((rp.targetState.moveFlags & PMF_MELEE) != 0) && (nowMs < rp.nextMeleeFallbackMs);
+                if (!clip && !meleePlaying && !command.jump && !command.airborne && command.move && fnGoStraight) {
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
                                      groundZ,command.mode,uint32_t(900));
-                } else if (!clip && command.stop && !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
+                } else if (!clip && !meleePlaying && command.stop && !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
                     InvokeNativeVoid(fnClearTasks,rp.nativeHandle);
                 }
                 if (!clip && std::abs(command.playback - rp.playback) > .045f) {
                     InvokeNativeVoid(fnMoveSpeed,rp.nativeHandle,command.playback);
                     rp.playback = command.playback;
                 }
-                rp.wasMoving = command.mode != 0;
-                // Preserve the engine's foot placement for small grounded errors, and never clobber jump launch impulse.
-                bool jumpLaunching = command.jump || (rp.drive.lastJump > 0 && nowMs - rp.drive.lastJump < 160 && command.velocity.z <= 0.25f);
+                rp.wasMoving = !command.jump && !command.airborne && command.mode != 0;
+                // Preserve the engine's foot placement and jump impulse; only correct velocity on drift or airborne arcs.
+                bool jumpLaunching = command.jump || (rp.drive.lastJump > 0 && nowMs - rp.drive.lastJump < 180 && command.velocity.z <= 0.25f);
                 if (!ragdoll && !jumpLaunching && (command.airborne || command.snap || command.stop ||
-                    dist > (rp.wasMoving ? .18f : .07f))) {
+                    dist > (rp.wasMoving ? .35f : .08f))) {
                     auto v = command.velocity;
                     InvokeNativeVoid(fnSetCharVel,rp.nativeHandle,v.x,v.y,v.z);
                 }
-                if (!ragdoll) InvokeNativeVoid(fnSetCharHeading,rp.nativeHandle,rp.targetState.heading);
+                if (!ragdoll) {
+                    float curH = rp.targetState.heading;
+                    if (auto fnGetPedHeading = ResolveNative(HASH_GET_CHAR_HEADING)) {
+                        InvokeNativeVoid(fnGetPedHeading, rp.nativeHandle, &curH);
+                    }
+                    float hDiff = std::abs(std::fmod(rp.targetState.heading - curH + 540.0f, 360.0f) - 180.0f);
+                    if (!rp.wasMoving || hDiff > 18.0f) {
+                        InvokeNativeVoid(fnSetCharHeading,rp.nativeHandle,rp.targetState.heading);
+                    }
+                }
             }
             // A reliable shot is the sole firing trigger. Snapshot flags never
             // create a second bullet or start an autonomous combat task.

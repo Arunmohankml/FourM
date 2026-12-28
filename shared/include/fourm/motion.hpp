@@ -39,9 +39,9 @@ inline Phase MovementPhase(const PlayerStateSnapshot& p) {
 }
 
 inline uint16_t Gait(float speed, uint16_t previous) {
-    if (speed > ((previous & PMF_SPRINTING) ? 4.15f : 4.65f)) return PMF_SPRINTING;
-    if (speed > ((previous & PMF_RUNNING) ? 1.65f : 1.95f)) return PMF_RUNNING;
-    if (speed > ((previous & PMF_WALKING) ? .12f : .26f)) return PMF_WALKING;
+    if (speed > ((previous & PMF_SPRINTING) ? 4.05f : 4.45f)) return PMF_SPRINTING;
+    if (speed > ((previous & PMF_RUNNING) ? 1.55f : 1.85f)) return PMF_RUNNING;
+    if (speed > ((previous & PMF_WALKING) ? .12f : .25f)) return PMF_WALKING;
     return 0;
 }
 
@@ -235,16 +235,16 @@ struct PedDrive {
         float error = delta.Length();
         cmd.snap = error > (cmd.airborne ? 8.f : 5.f);
         float speed = std::hypot(p.velocity.x, p.velocity.y);
-        bool moving = gait(phase) && speed > .08f;
+        bool moving = !cmd.airborne && !cmd.jump && gait(phase) && speed > .08f;
         if (moving) {
             Vec3 dir{p.velocity.x/speed, p.velocity.y/speed, 0};
             bool changed = dir.x*direction.x + dir.y*direction.y < .82f;
             cmd.move = phase != previous || changed || now >= refresh || cmd.snap;
             cmd.mode = phase == Phase::Sprint ? 4 : phase == Phase::Run ? 3 : 2;
-            float reference = cmd.mode == 4 ? 6.f : cmd.mode == 3 ? 3.5f : 1.45f;
-            cmd.playback = std::clamp(speed/reference, .72f, 1.32f);
-            cmd.destination = p.position + dir * std::max(1.2f, speed*.85f);
-            if (cmd.move) { direction = dir; refresh = now + 600; }
+            float reference = cmd.mode == 4 ? 5.8f : cmd.mode == 3 ? 3.4f : 1.45f;
+            cmd.playback = std::clamp(speed/reference, .78f, 1.32f);
+            cmd.destination = p.position + dir * std::max(15.f, speed*5.f);
+            if (cmd.move) { direction = dir; refresh = now + 550; }
         }
         cmd.stop = phase == Phase::Idle && gait(previous);
         cmd.velocity = p.velocity;

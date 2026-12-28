@@ -84,7 +84,7 @@ struct ActionCapture {
             strikeUntil = jumpUntil = 0;
             return;
         }
-        if (p.moveFlags & PMF_JUMPING) jumpUntil = now + 135;
+        if (p.moveFlags & PMF_JUMPING) jumpUntil = now + 220;
         if (now < jumpUntil && !(p.moveFlags & PMF_FALLING)) p.moveFlags |= PMF_JUMPING;
         if (p.moveFlags & (PMF_JUMPING | PMF_FALLING)) {
             strikeUntil = 0;

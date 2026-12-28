@@ -125,6 +125,10 @@ private:
         uint32_t contactClip = 0;
         uint64_t nextClipMs = 0;
         uint64_t nextMeleeFallbackMs = 0;
+        uint64_t enteringHoldUntilMs = 0;
+        uint64_t exitHoldUntilMs = 0;
+        uint64_t nextJumpTryMs = 0;
+        bool meleeToggle = false;
         uint32_t lastAmmo = 0;
         uint16_t lastClipAmmo = 0xffff;
         uint64_t nextRagdollMs = 0;
@@ -244,6 +248,8 @@ private:
     // GTA V-style 0-ammo weapon persistence + dry-fire aim/sound state
     bool prevDryLmb_ = false;
     bool dryAimForced_ = false;
+    bool prevSpaceKey_ = false;
+    uint64_t localJumpPressedUntilMs_ = 0;
 };
 
 } // namespace fourm::client
