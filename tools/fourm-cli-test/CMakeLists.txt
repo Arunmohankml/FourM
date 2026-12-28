@@ -1,0 +1,2 @@
+add_executable(FourMTestClient main.cpp)
+target_link_libraries(FourMTestClient PRIVATE fourm_shared)

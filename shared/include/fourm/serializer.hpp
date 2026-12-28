@@ -1,0 +1,304 @@
+#pragma once
+
+#include "common.hpp"
+#include "protocol.hpp"
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace fourm {
+
+class ByteWriter {
+public:
+    explicit ByteWriter(size_t reserveBytes = 128) { buf_.reserve(reserveBytes); }
+
+    void WriteU8(uint8_t v) { buf_.push_back(v); }
+    void WriteI8(int8_t v) { buf_.push_back(static_cast<uint8_t>(v)); }
+
+    void WriteU16(uint16_t v) { WriteRaw(&v, sizeof(v)); }
+    void WriteU32(uint32_t v) { WriteRaw(&v, sizeof(v)); }
+    void WriteI32(int32_t v) { WriteRaw(&v, sizeof(v)); }
+    void WriteF32(float v) { WriteRaw(&v, sizeof(v)); }
+
+    void WriteVec3(const Vec3& v) {
+        WriteF32(v.x);
+        WriteF32(v.y);
+        WriteF32(v.z);
+    }
+
+    void WriteQuat(const Quat& q) {
+        WriteF32(q.x);
+        WriteF32(q.y);
+        WriteF32(q.z);
+        WriteF32(q.w);
+    }
+
+    bool WriteString(const std::string& s, size_t maxLen = 512) {
+        if (s.size() > maxLen || s.size() > 0xFFFF) return false;
+        WriteU16(static_cast<uint16_t>(s.size()));
+        if (!s.empty()) WriteRaw(s.data(), s.size());
+        return true;
+    }
+
+    void WritePlayerState(const PlayerStateSnapshot& st) {
+        WriteU16(st.playerId);
+        WriteU32(st.timestampMs);
+        WriteVec3(st.position);
+        WriteVec3(st.velocity);
+        WriteVec3(st.aimTarget);
+        WriteF32(st.heading);
+        WriteF32(st.health);
+        WriteF32(st.armor);
+        WriteU32(st.modelHash);
+        WriteU32(st.weaponHash);
+        WriteU32(st.weaponAmmo);
+        WriteU32(st.vehicleId);
+        WriteI8(st.seatIndex);
+        WriteU16(st.moveFlags);
+        WriteU32(st.animGroupHash);
+        WriteU32(st.animNameHash);
+        if (st.animNameHash || st.clipAmmo != 0xffff) {
+            WriteU32(0x314d5046); // FPM1 optional player metadata
+            WriteU16(st.animPhase);
+            WriteU16(st.clipAmmo);
+            if (!st.scriptAnim.empty() && ValidAnimLabel(st.scriptGroup) && ValidAnimLabel(st.scriptAnim)) {
+                WriteU32(0x314d4e41); // ANM1 script animation identifiers
+                WriteString(st.scriptGroup, 63);
+                WriteString(st.scriptAnim, 63);
+            }
+        }
+    }
+
+    void WriteVehicleState(const VehicleStateSnapshot& st) {
+        WriteU32(st.entityId);
+        WriteU32(st.modelHash);
+        WriteU16(st.ownerPlayerId);
+        WriteU16(st.driverPlayerId);
+        WriteU32(st.timestampMs);
+        WriteVec3(st.position);
+        WriteVec3(st.rotation);
+        WriteQuat(st.quaternion);
+        WriteVec3(st.velocity);
+        WriteVec3(st.angularVelocity);
+        WriteF32(st.health);
+        WriteF32(st.engineHealth);
+        WriteF32(st.steeringAngle);
+        WriteF32(st.throttle);
+        WriteF32(st.brake);
+        WriteU8(st.colorPrimary);
+        WriteU8(st.colorSecondary);
+        WriteU8(st.colorExtra1);
+        WriteU8(st.colorExtra2);
+        WriteU8(st.doorOpenMask);
+        WriteU8(st.doorDamagedMask);
+        WriteU8(st.tyreBurstMask);
+        WriteU8(st.lockStatus);
+        WriteU16(st.flags);
+    }
+
+    const std::vector<uint8_t>& Data() const { return buf_; }
+    std::vector<uint8_t>& MutableData() { return buf_; }
+
+private:
+    void WriteRaw(const void* ptr, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(ptr);
+        buf_.insert(buf_.end(), p, p + len);
+    }
+    std::vector<uint8_t> buf_;
+};
+
+class ByteReader {
+public:
+    ByteReader(const uint8_t* data, size_t len) : data_(data), len_(len), pos_(0), ok_(true) {}
+
+    bool Ok() const { return ok_; }
+    size_t Remaining() const { return (pos_ <= len_) ? (len_ - pos_) : 0; }
+
+    uint8_t ReadU8() {
+        uint8_t v = 0;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
+    int8_t ReadI8() {
+        int8_t v = 0;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
+    uint16_t ReadU16() {
+        uint16_t v = 0;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
+    uint32_t ReadU32() {
+        uint32_t v = 0;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
+    int32_t ReadI32() {
+        int32_t v = 0;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
+    float ReadF32() {
+        float v = 0.0f;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
+    Vec3 ReadVec3() {
+        Vec3 v;
+        v.x = ReadF32();
+        v.y = ReadF32();
+        v.z = ReadF32();
+        return v;
+    }
+
+    Quat ReadQuat() {
+        Quat q;
+        q.x = ReadF32();
+        q.y = ReadF32();
+        q.z = ReadF32();
+        q.w = ReadF32();
+        return q;
+    }
+
+    std::string ReadString(size_t maxLen = 512) {
+        uint16_t slen = ReadU16();
+        if (!ok_ || slen > maxLen || slen > Remaining()) {
+            ok_ = false;
+            return {};
+        }
+        std::string s(reinterpret_cast<const char*>(data_ + pos_), slen);
+        pos_ += slen;
+        return s;
+    }
+
+    PlayerStateSnapshot ReadPlayerState() {
+        PlayerStateSnapshot st;
+        st.playerId = ReadU16();
+        st.timestampMs = ReadU32();
+        st.position = ReadVec3();
+        st.velocity = ReadVec3();
+        st.aimTarget = ReadVec3();
+        st.heading = ReadF32();
+        st.health = ReadF32();
+        st.armor = ReadF32();
+        st.modelHash = ReadU32();
+        st.weaponHash = ReadU32();
+        st.weaponAmmo = ReadU32();
+        st.vehicleId = ReadU32();
+        st.seatIndex = ReadI8();
+        st.moveFlags = ReadU16();
+        st.animGroupHash = ReadU32();
+        st.animNameHash = ReadU32();
+        if (Remaining() >= 8) {
+            uint32_t marker = 0;
+            std::memcpy(&marker, data_+pos_, 4);
+            if (marker == 0x314d5046) {
+                ReadU32();
+                st.animPhase = ReadU16();
+                st.clipAmmo = ReadU16();
+                if (Remaining() >= 4) {
+                    std::memcpy(&marker, data_+pos_, 4);
+                    if (marker == 0x314d4e41) {
+                        ReadU32();
+                        st.scriptGroup = ReadString(63);
+                        st.scriptAnim = ReadString(63);
+                        if (!ValidAnimLabel(st.scriptGroup) || !ValidAnimLabel(st.scriptAnim)) ok_ = false;
+                    }
+                }
+            }
+        }
+        return st;
+    }
+
+    VehicleStateSnapshot ReadVehicleState() {
+        VehicleStateSnapshot st;
+        st.entityId = ReadU32();
+        st.modelHash = ReadU32();
+        st.ownerPlayerId = ReadU16();
+        st.driverPlayerId = ReadU16();
+        st.timestampMs = ReadU32();
+        st.position = ReadVec3();
+        st.rotation = ReadVec3();
+        st.quaternion = ReadQuat();
+        st.velocity = ReadVec3();
+        st.angularVelocity = ReadVec3();
+        st.health = ReadF32();
+        st.engineHealth = ReadF32();
+        st.steeringAngle = ReadF32();
+        st.throttle = ReadF32();
+        st.brake = ReadF32();
+        st.colorPrimary = ReadU8();
+        st.colorSecondary = ReadU8();
+        st.colorExtra1 = ReadU8();
+        st.colorExtra2 = ReadU8();
+        st.doorOpenMask = ReadU8();
+        st.doorDamagedMask = ReadU8();
+        st.tyreBurstMask = ReadU8();
+        st.lockStatus = ReadU8();
+        st.flags = ReadU16();
+        return st;
+    }
+
+private:
+    void ReadRaw(void* dst, size_t len) {
+        if (!ok_ || pos_ + len > len_) {
+            ok_ = false;
+            return;
+        }
+        std::memcpy(dst, data_ + pos_, len);
+        pos_ += len;
+    }
+
+    const uint8_t* data_;
+    size_t len_;
+    size_t pos_;
+    bool ok_;
+};
+
+// Each record is a full snapshot. Losing a packet needs no baseline repair.
+template<class PlayerFn, class VehicleFn>
+bool DecodeBatch(const uint8_t* data, size_t length, PlayerFn player, VehicleFn vehicle) {
+    if (!length || length > MAX_PACKET_SIZE-sizeof(PacketHeader)) return false;
+    while (length) {
+        if (length < 2 || size_t(data[1])+2 > length) return false;
+        size_t n=data[1];
+        ByteReader r(data+2,n);
+        if (data[0]==uint8_t(PacketType::PlayerState)) {
+            auto st=r.ReadPlayerState();
+            if (!r.Ok() || r.Remaining()) return false;
+            player(st);
+        } else if (data[0]==uint8_t(PacketType::VehicleState)) {
+            auto st=r.ReadVehicleState();
+            if (!r.Ok() || r.Remaining()) return false;
+            vehicle(st);
+        } else return false;
+        length-=n+2;
+        data+=n+2;
+    }
+    return true;
+}
+
+inline std::vector<uint8_t> BuildPacket(PacketType type, uint8_t flags, uint16_t seq, uint16_t ack, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> out(sizeof(PacketHeader) + payload.size());
+    PacketHeader hdr;
+    hdr.type = static_cast<uint8_t>(type);
+    hdr.flags = flags;
+    hdr.seq = seq;
+    hdr.ack = ack;
+    hdr.payloadSize = static_cast<uint16_t>(payload.size());
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (!payload.empty()) {
+        std::memcpy(out.data() + sizeof(hdr), payload.data(), payload.size());
+    }
+    return out;
+}
+
+} // namespace fourm

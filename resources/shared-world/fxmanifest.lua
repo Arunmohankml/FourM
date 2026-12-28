@@ -1,0 +1,5 @@
+﻿fx_version 'fourm-v1'
+game 'gta4'
+description 'Server-managed peds, traffic and props'
+server_script 'server.lua'
+client_script 'client.lua'

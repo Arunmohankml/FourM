@@ -1,0 +1,4 @@
+# FOURM Custom Vehicle Metadata Template (GTA IV IDE format)
+# Drop custom .wft / .wtd files in stream/ and declare them in fxmanifest.lua files {}
+cars
+end

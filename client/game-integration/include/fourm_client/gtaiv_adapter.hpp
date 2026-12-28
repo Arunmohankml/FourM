@@ -1,0 +1,249 @@
+#pragma once
+
+#include "fourm_client/game_adapter.hpp"
+#include "fourm/motion.hpp"
+#include "fourm/clips.hpp"
+#include <functional>
+#include <deque>
+#include <mutex>
+#include <atomic>
+#include <unordered_map>
+
+namespace fourm::client {
+
+// Clean-room RAGE IV scrNativeCallContext (matches GTA IV x86 native ABI)
+struct alignas(16) NativeCallContext {
+    void* returnVal = nullptr;
+    uint32_t argCount = 0;
+    void* args = nullptr;
+    uint32_t dataCount = 0;
+    float* vectorOutputs[4]{};
+    float vectorValues[4][4]{};
+    void FinishVectors() {
+        while (dataCount && dataCount <= 4) {
+            auto slot = --dataCount;
+            if (vectorOutputs[slot])
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    vectorOutputs[slot][axis] = vectorValues[slot][axis];
+        }
+    }
+};
+static_assert(offsetof(NativeCallContext, vectorValues) == 0x20);
+
+using NativeHandlerFn = void(__cdecl*)(NativeCallContext*);
+
+class GTAIVAdapter final : public IGameAdapter {
+public:
+    GTAIVAdapter();
+    ~GTAIVAdapter() override;
+
+    static void ApplyEarlyPatches();
+    static void Log(const std::string& msg);
+
+    GameVersion GetGameVersion() const override { return version_; }
+    std::string GetGameVersionString() const override;
+    bool Initialize() override;
+    void Shutdown() override;
+    void OnGameTick() override;
+
+    bool ReadLocalPlayerState(PlayerStateSnapshot& out) override;
+    void ApplyLocalSpawn(const Vec3& pos, float health) override;
+    bool ConsumeLocalShot(Vec3& muzzle, Vec3& target, uint32_t& weaponHash);
+    bool ConsumeVehicleCreateRequest(VehicleStateSnapshot& vs, uint32_t& localCarHandle);
+    bool ConsumeLocalVehicleState(VehicleStateSnapshot& vs);
+    void SetLocalAuthority(uint32_t id, bool owned);
+    void BindCreatedVehicle(uint32_t localCarHandle, const VehicleStateSnapshot& vs);
+
+    bool SpawnRemotePlayer(uint16_t playerId, const std::string& name, const PlayerStateSnapshot& initial) override;
+    void UpdateRemotePlayer(uint16_t playerId, const PlayerStateSnapshot& state) override;
+    void RemoveRemotePlayer(uint16_t playerId) override;
+
+    bool CreateNetworkVehicle(const VehicleStateSnapshot& vs) override;
+    void UpdateNetworkVehicle(const VehicleStateSnapshot& vs) override;
+    void RemoveNetworkVehicle(uint32_t entityId) override;
+    void PutPlayerInVehicle(uint16_t playerId, uint32_t entityId, int8_t seat) override;
+
+    void SetWeather(int weatherId) override;
+    void SetTime(int hour, int minute) override;
+    void FireRemoteWeaponShot(uint16_t shooterId, const Vec3& muzzle, const Vec3& target, uint32_t weaponHash) override;
+    void PushChatMessage(const std::string& sender, const std::string& msg) override;
+    void PushNotification(const std::string& text) override;
+    void SetPlayerList(const std::vector<OverlayPlayerEntry>& list) override;
+
+    // Overlay / Input state accessed from DX9 EndScene & WndProc hooks
+    void RenderOverlay(void* d3dDevice);
+    void OnDeviceLost();
+    bool HandleWindowMessage(unsigned int msg, uintptr_t wParam, intptr_t lParam);
+    void SetChatSubmitCallback(std::function<void(const std::string&)> cb) { onChatSubmit_ = std::move(cb); }
+    void SetConsoleCommandCallback(std::function<void(const std::string&)> cb) { onConsoleCmd_ = std::move(cb); }
+    void SetGameTickCallback(std::function<void()> cb) { onGameTick_ = std::move(cb); }
+    void PushConsoleLog(const std::string& line);
+    NativeHandlerFn ResolveNative(uint32_t hash);
+    void EnableNativeFinder(uintptr_t addr) { findNativeAddr_ = addr; }
+    void SyncRemoteEntitiesOnGameThread();
+    void* GetGameWindowHandle() const;
+    uint32_t GetLocalPedHandle() const;
+    void ObserveScriptAnimation(uint32_t ped, const char* group, const char* name);
+    bool IsRemotePlayerActive(uint16_t serverId) const;
+    uint32_t GetRemotePedHandle(uint16_t serverId) const;
+    std::string GetRemotePlayerName(uint16_t serverId) const;
+    std::atomic<bool> hasHtmlChat{false};
+    bool IsInputCaptured() const { return chatOpen_ || consoleOpen_; }
+    bool IsNativeMenuOpen() const;
+    std::pair<int,int> ScriptMenuFrame(const std::string& title, const std::vector<std::string>& items, int page, int pages);
+    void CloseScriptMenu();
+    void AddScriptMenuWheel(int delta) { menuWheel_.fetch_add(delta); }
+    bool ScriptMenuActive() const { return scriptMenuActive_.load(); }
+    void SetNuiMouseActive(bool active) { nuiMouseActive_ = active; }
+    void SetPreloadStandby(bool standby);
+    bool IsPreloadStandby() const { return preloadStandby_.load(); }
+
+private:
+    std::atomic<bool> preloadStandby_{false};
+    std::atomic<bool> scriptMenuActive_{false};
+    std::atomic<int> menuWheel_{0};
+    std::string scriptMenuTitle_;
+    std::vector<std::string> scriptMenuItems_;
+    int scriptMenuPage_=1, scriptMenuPages_=1, scriptMenuHover_=-1;
+    uint64_t scriptMenuUpdated_=0;
+    bool menuKeys_[16]={};
+    uint64_t metricStart_ = 0, frames_ = 0, deviations_ = 0, hardSnaps_ = 0;
+    double syncUs_ = 0, deviationSum_ = 0, worstUs_ = 0;
+    struct RemotePedHandle {
+        uint32_t nativeHandle = 0;
+        uint32_t blipHandle = 0;
+        uint32_t requestedModel = 0;
+        uint64_t nextSpawnAttemptMs = 0;
+        PedDrive drive;
+        uint64_t nextAimMs = 0, nextSeatTryMs = 0;
+        float playback = 1;
+        uint32_t activeClip = 0;
+        uint16_t lastStrikePhase = 0;
+        uint64_t strikeStartedMs = 0;
+        uint64_t lastContactMs = 0;
+        uint16_t contactPhase = 0;
+        uint32_t contactClip = 0;
+        uint64_t nextClipMs = 0;
+        uint64_t nextMeleeFallbackMs = 0;
+        uint32_t lastAmmo = 0;
+        uint16_t lastClipAmmo = 0xffff;
+        uint64_t nextRagdollMs = 0;
+        Vec3 lastAim{};
+        bool pendingDelete = false;
+        bool wasMoving = false;
+        bool wasDead = false;
+        bool wasCrouching = false;
+        uint32_t lastWeapon = 0;
+        uint32_t lastVehicleId = INVALID_ENTITY_ID;
+        int8_t lastSeatIndex = -1;
+        uint32_t authVehicleId = INVALID_ENTITY_ID;
+        int8_t authSeatIndex = -1;
+        uint64_t authSetMs = 0;
+        std::string name;
+        PlayerStateSnapshot targetState;
+    };
+
+    struct NetworkVehHandle {
+        uint32_t nativeHandle = 0;
+        uint32_t requestedModel = 0;
+        bool pendingDelete = false;
+        int deleteDelayTicks = 0;
+        uint64_t lastUpdateMs = 0;
+        VehicleKind kind = VehicleKind::Unknown;
+        float lastHealth = -1, lastEngineHealth = -1;
+        float lastSpeed = 0;
+        bool locallyDriven = false, localAuthority = false;
+        bool colorsApplied = false;
+        bool wasDead = false;
+        uint8_t lastColors[4] = {0, 0, 0, 0};
+        uint8_t lastDoorOpenMask = 0;
+        uint8_t lastDoorDamagedMask = 0;
+        uint8_t lastTyreBurstMask = 0;
+        uint8_t lastLockStatus = 0;
+        uint16_t lastFlags = VF_NONE;
+        VehicleStateSnapshot targetState;
+    };
+
+    void DetectVersion();
+    bool InstallHooks();
+    uintptr_t FindPattern(const uint8_t* pattern, const char* mask) const;
+    bool RequestAndCheckModel(uint32_t modelHash);
+    friend class ClientLuaRuntime;
+
+    GameVersion version_ = GameVersion::Unknown;
+    uintptr_t baseAddr_ = 0;
+    size_t imageSize_ = 0;
+    bool initialized_ = false;
+    bool pendingLocalSpawn_ = false;
+    Vec3 pendingSpawnPos_{};
+    float pendingSpawnHealth_ = 100.0f;
+    int pendingWeather_ = -1;
+    int pendingHour_ = -1;
+    int pendingMinute_ = -1;
+
+    uintptr_t findNativeAddr_ = 0;
+
+    struct PendingShot {
+        uint16_t shooter;
+        uint64_t created;
+        Vec3 muzzle;
+        Vec3 target;
+        uint32_t weaponHash = 0;
+    };
+
+    std::mutex mutex_;
+    uint64_t lastLocalContactMs_ = 0;
+    std::unordered_map<uint16_t, RemotePedHandle> remotePeds_;
+    std::unordered_map<uint32_t, NetworkVehHandle> vehicles_;
+    std::vector<PendingShot> pendingShots_;
+    std::vector<OverlayChatLine> chatLines_;
+    std::vector<OverlayPlayerEntry> playerList_;
+    std::string activeNotification_;
+    uint64_t notificationUntilMs_ = 0;
+
+    bool chatOpen_ = false;
+    bool chatSkipNextChar_ = false;
+    bool consoleOpen_ = false;
+    bool menuOpen_ = false;
+    bool showPlayerList_ = false;
+    std::atomic<bool> nuiMouseActive_{false};
+    std::string chatInput_;
+    std::string consoleInput_;
+    std::vector<std::string> consoleLines_;
+    std::function<void(const std::string&)> onChatSubmit_;
+    std::function<void(const std::string&)> onConsoleCmd_;
+    std::function<void()> onGameTick_;
+
+    // Cached local state read safely on the game thread for the network thread
+    ActionCapture actions_;
+    std::string scriptGroup_, scriptAnim_;
+    PlayerStateSnapshot cachedLocalState_{};
+    bool hasCachedLocalState_ = false;
+    uint64_t lastLocalSampleMs_ = 0;
+    uint64_t lastLocalVehSampleMs_ = 0;
+    Vec3 prevLocalVehRot_{};
+    bool hasPrevLocalVehRot_ = false;
+    bool localModelApplied_ = false;
+
+    std::deque<PendingShot> localShots_;
+    uint64_t lastLocalShotMs_ = 0;
+
+    std::unordered_map<uint32_t, uint32_t> localCarToNetId_;
+    std::unordered_map<uint32_t, uint32_t> requestedCarHandles_;
+    bool hasPendingVehCreate_ = false;
+    VehicleStateSnapshot pendingVehCreate_{};
+    uint32_t pendingVehLocalHandle_ = 0;
+    VehicleStateSnapshot cachedLocalVehState_{};
+    bool hasCachedLocalVehState_ = false;
+    uint32_t pendingPassVeh_ = 0;
+    int8_t pendingPassSeat_ = -1;
+    uint64_t pendingPassUntilMs_ = 0;
+    bool prevFKey_ = false;
+    uint64_t fKeyProtectUntilMs_ = 0;
+
+    // GTA V-style 0-ammo weapon persistence + dry-fire aim/sound state
+    bool prevDryLmb_ = false;
+    bool dryAimForced_ = false;
+};
+
+} // namespace fourm::client

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FOURM — GTA IV Multiplayer</title>
+    <link rel="icon" type="image/png" href="/logo.png">
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="fx-shell">
+    <header class="fx-topbar">
+        <div class="fx-brand">
+            <img class="fx-logo-img" src="/logo.png" alt="FOURM">
+            <span class="fx-wordmark">FOURM</span>
+        </div>
+
+        <nav class="fx-nav">
+            <button class="nav-btn active" data-view="home">Home</button>
+            <button class="nav-btn" data-view="servers">Play</button>
+            <button class="nav-btn" data-view="favorites">Favorites</button>
+            <button class="nav-btn" data-view="direct">Direct Connect</button>
+            <button class="nav-btn" data-view="host">Host Server</button>
+            <button class="nav-btn" data-view="settings">Settings</button>
+            <button class="nav-btn" data-view="logs">Logs</button>
+        </nav>
+
+        <div class="fx-actions">
+            <div class="gta-pill" id="gtaStatusPill">Checking GTA IV...</div>
+            <span class="nick-badge" id="nickBadge">Player</span>
+            <button class="btn-secondary sm" id="btnStartLocalServer">Quick Host</button>
+            <button class="btn-primary sm" id="btnRefresh">Refresh</button>
+            <button class="btn-secondary sm" id="btnQuitGame" title="Quit GTA IV">Quit</button>
+        </div>
+    </header>
+
+    <main class="fx-main">
+        <h1 id="viewTitle" class="sr-only">Home</h1>
+
+        <section id="view-home" class="view active">
+            <div class="fx-hero">
+                <div class="fx-hero-content">
+                    <div class="fx-kicker">GRAND THEFT AUTO IV • MULTIPLAYER</div>
+                    <h2>Welcome to FOURM</h2>
+                    <p>Community-hosted Liberty City servers with interpolated UDP sync, custom vehicle streaming, and Lua 5.4 resources.</p>
+                    <div class="fx-hero-cta">
+                        <button class="btn-primary lg" onclick="document.querySelector('[data-view=servers]').click()">Browse Servers</button>
+                        <button class="btn-secondary lg" onclick="document.querySelector('[data-view=host]').click()">Host a Server</button>
+                    </div>
+                </div>
+                <div class="fx-hero-stats">
+                    <div class="stat-box"><span id="statOnlineCount">0</span><label>Servers Online</label></div>
+                    <div class="stat-box"><span id="statPlayerCount">0</span><label>Players Online</label></div>
+                    <div class="stat-box"><span id="statGtaVer">—</span><label>GTA IV Build</label></div>
+                </div>
+            </div>
+
+            <div class="fx-section-header">
+                <h3>History &amp; Saved Servers</h3>
+            </div>
+            <div id="homeServerGrid" class="server-grid"></div>
+        </section>
+
+        <section id="view-servers" class="view">
+            <div class="toolbar">
+                <input type="text" id="serverSearch" placeholder="Search servers by name, gamemode, or tags...">
+                <select id="filterMode">
+                    <option value="all">All Servers</option>
+                    <option value="online">Online Only</option>
+                </select>
+            </div>
+            <div class="split-layout">
+                <div id="serverListContainer" class="server-list"></div>
+                <div id="serverDetails" class="details-panel">
+                    <div class="details-banner">FOURM SERVER</div>
+                    <h3>Select a server</h3>
+                    <p class="muted">Click any server to inspect live ping, streamed resources, and connect.</p>
+                </div>
+            </div>
+        </section>
+
+        <section id="view-favorites" class="view">
+            <div class="fx-section-header"><h3>Favorite Servers</h3></div>
+            <div id="favoritesList" class="server-grid"></div>
+        </section>
+
+        <section id="view-direct" class="view">
+            <div class="card form-card">
+                <h3>Direct IP Connection</h3>
+                <label>Server Address (IP:Port)</label>
+                <input type="text" id="directAddress" value="127.0.0.1:30120" placeholder="127.0.0.1:30120">
+                <label>Password (Optional)</label>
+                <input type="password" id="directPassword" placeholder="Leave blank if none">
+                <div class="btn-row">
+                    <button class="btn-secondary" id="btnProbeDirect">Query Server</button>
+                    <button class="btn-secondary" id="btnSyncDirect">Sync Resources</button>
+                    <button class="btn-primary" id="btnConnectDirect">Connect &amp; Launch GTA IV</button>
+                </div>
+                <div id="directProbeResult" class="probe-box"></div>
+            </div>
+        </section>
+
+        <section id="view-host" class="view">
+            <div class="card form-card">
+                <h3>Create &amp; Host Dedicated Server</h3>
+                <label>Server Name</label>
+                <input type="text" id="hostName" value="My FourM Liberty City Server">
+                <div class="two-col">
+                    <div><label>Gamemode</label><input type="text" id="hostMode" value="Freeroam"></div>
+                    <div><label>Port (UDP + TCP)</label><input type="number" id="hostPort" value="30120"></div>
+                </div>
+                <div class="two-col">
+                    <div><label>Max Players</label><input type="number" id="hostMaxClients" value="32" min="2" max="64"></div>
+                    <div><label>Server Password (Optional)</label><input type="password" id="hostPassword" placeholder="Public if blank"></div>
+                </div>
+                <div class="two-col">
+                    <div><label>Default Hour (0-23)</label><input type="number" id="hostHour" value="12" min="0" max="23"></div>
+                    <div><label>Weather ID (0=Clear)</label><input type="number" id="hostWeather" value="0" min="0" max="9"></div>
+                </div>
+                <label>Enabled Lua Resources</label>
+                <div class="check-row">
+                    <label class="chk"><input type="checkbox" class="res-chk" value="chat" checked> chat</label>
+                    <label class="chk"><input type="checkbox" class="res-chk" value="freeroam" checked> freeroam</label>
+                    <label class="chk"><input type="checkbox" class="res-chk" value="admin" checked> admin</label>
+                    <label class="chk"><input type="checkbox" class="res-chk" value="custom-vehicles" checked> custom-vehicles</label>
+                </div>
+                <div class="btn-row">
+                    <button class="btn-primary" id="btnCreateServer">Generate server.cfg &amp; Start Server</button>
+                </div>
+                <div id="hostResult" class="probe-box"></div>
+            </div>
+        </section>
+
+        <section id="view-settings" class="view">
+            <div class="card form-card">
+                <h3>Client Settings</h3>
+                <label>Multiplayer Nickname</label>
+                <input type="text" id="settingNickname" placeholder="Your Nickname">
+                <label>GTA IV Installation Directory (containing GTAIV.exe)</label>
+                <input type="text" id="settingGtaPath" placeholder="C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto IV\GTAIV">
+                <div class="btn-row">
+                    <button class="btn-primary" id="btnSaveSettings">Save &amp; Validate</button>
+                </div>
+                <div id="settingsStatus" class="probe-box"></div>
+            </div>
+        </section>
+
+        <section id="view-logs" class="view">
+            <div class="card">
+                <h3>Diagnostics &amp; Launcher Logs</h3>
+                <div id="diagGrid" class="diag-grid"></div>
+                <pre id="logOutput" class="log-box"></pre>
+            </div>
+        </section>
+    </main>
+</div>
+<div id="connectModal" class="connect-modal" style="display:none;">
+    <div class="connect-modal-card">
+        <div class="connect-modal-title" id="connectModalTitle">Connecting to Server</div>
+        <div class="connect-modal-sub" id="connectModalSub">Preparing resources...</div>
+        <div class="progress-track">
+            <div class="progress-fill" id="connectProgressFill" style="width:0%"></div>
+        </div>
+        <div class="connect-modal-stats" id="connectModalStats">0 / 0 files (0%)</div>
+    </div>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,309 @@
+let appStatus = {};
+let servers = [];
+let selectedServer = null;
+
+function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.display = 'block';
+    setTimeout(() => { t.style.display = 'none'; }, 3500);
+}
+
+async function apiGet(url) {
+    const r = await fetch(url);
+    return r.json();
+}
+
+async function apiPost(url, payload) {
+    const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    return r.json();
+}
+
+function switchView(name) {
+    document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+    document.getElementById('view-' + name).classList.add('active');
+    document.querySelector(`.nav-btn[data-view="${name}"]`).classList.add('active');
+    const titles = {
+        home: 'Home', servers: 'Server Browser', favorites: 'Favorites',
+        direct: 'Direct Connect', host: 'Create Server', settings: 'Settings', logs: 'Troubleshooting'
+    };
+    document.getElementById('viewTitle').textContent = titles[name] || 'FOURM';
+}
+
+function renderServerCard(s, onClick) {
+    const div = document.createElement('div');
+    div.className = 'server-card';
+    const badge = s.online
+        ? `<span class="badge online">${s.ping} ms</span>`
+        : `<span class="badge offline">Offline</span>`;
+    const players = s.online ? `${s.clients}/${s.maxclients}` : '—';
+    const name = s.online ? s.hostname : s.address;
+    const mode = s.online ? (s.gamemode || 'Freeroam') : 'Unreachable';
+    div.innerHTML = `
+        <div class="server-head">
+            <span class="server-name">${name}</span>
+            ${badge}
+        </div>
+        <div class="server-meta">
+            <span>${mode} • ${s.address}</span>
+            <span>${players} players</span>
+        </div>`;
+    div.onclick = () => onClick(s);
+    return div;
+}
+
+function showServerDetails(s) {
+    selectedServer = s;
+    const box = document.getElementById('serverDetails');
+    const favLabel = s.favorite ? 'Remove Favorite' : 'Add Favorite';
+    box.innerHTML = `
+        <h3>${s.online ? s.hostname : s.address}</h3>
+        <p class="muted">Address: ${s.address}</p>
+        <p>Status: <strong>${s.online ? 'Online (' + s.ping + ' ms)' : 'Offline'}</strong></p>
+        <p>Players: <strong>${s.online ? s.clients + '/' + s.maxclients : 'N/A'}</strong></p>
+        <p>Gamemode: <strong>${s.gamemode || '—'}</strong></p>
+        <p>Tags: <span class="muted">${s.tags || 'none'}</span></p>
+        <div class="btn-row">
+            <button class="btn-primary" id="btnDetailConnect">Connect</button>
+            <button class="btn-secondary" id="btnDetailSync">Sync Resources</button>
+            <button class="btn-secondary" id="btnDetailFav">${favLabel}</button>
+        </div>
+        <div id="detailSyncStatus" class="probe-box"></div>`;
+    document.getElementById('btnDetailConnect').onclick = () => connectToAddress(s.address, '');
+    document.getElementById('btnDetailSync').onclick = async () => {
+        const stEl = document.getElementById('detailSyncStatus');
+        const res = await waitForResourceSync(s.address, st => {
+            stEl.textContent = `Syncing ${st.doneFiles}/${st.totalFiles}: ${st.currentFile || ''}`;
+        });
+        stEl.textContent = res.ok
+            ? `Synced: ${res.downloaded} downloaded, ${res.cached} cached`
+            : (res.error || 'Sync failed');
+        await refreshStatus();
+    };
+    document.getElementById('btnDetailFav').onclick = async () => {
+        await apiPost('/api/favorites', { address: s.address, add: !s.favorite });
+        await refreshAll();
+    };
+}
+
+function renderServerLists() {
+    const query = (document.getElementById('serverSearch').value || '').toLowerCase();
+    const filter = document.getElementById('filterMode').value;
+
+    const listEl = document.getElementById('serverListContainer');
+    const homeEl = document.getElementById('homeServerGrid');
+    const favEl = document.getElementById('favoritesList');
+    listEl.innerHTML = '';
+    homeEl.innerHTML = '';
+    favEl.innerHTML = '';
+
+    let onlineCount = 0;
+    let totalPlayers = 0;
+    servers.forEach(s => {
+        if (s.online) {
+            onlineCount++;
+            totalPlayers += (s.clients || 0);
+        }
+        homeEl.appendChild(renderServerCard(s, srv => {
+            switchView('servers');
+            showServerDetails(srv);
+        }));
+        if (s.favorite) {
+            favEl.appendChild(renderServerCard(s, srv => {
+                switchView('servers');
+                showServerDetails(srv);
+            }));
+        }
+        if (filter === 'online' && !s.online) return;
+        const text = `${s.hostname || ''} ${s.address} ${s.gamemode || ''} ${s.tags || ''}`.toLowerCase();
+        if (query && !text.includes(query)) return;
+        listEl.appendChild(renderServerCard(s, showServerDetails));
+    });
+
+    document.getElementById('statOnlineCount').textContent = onlineCount;
+    document.getElementById('statPlayerCount').textContent = totalPlayers;
+}
+
+async function waitForResourceSync(address, statusCallback) {
+    const startRes = await apiPost('/api/sync-resources', { address });
+    if (!startRes.ok || !startRes.started) return startRes;
+    for (let i = 0; i < 600; i++) {
+        await new Promise(r => setTimeout(r, 150));
+        try {
+            const r = await fetch('/api/sync-status');
+            if (!r.ok) return { ok: false, error: 'Launcher update required (restart FourMLauncher.exe)' };
+            const st = await r.json();
+            if (statusCallback) statusCallback(st);
+            if (st.done) return st;
+        } catch (e) {
+            return { ok: false, error: 'Sync status error: ' + e.message };
+        }
+    }
+    return { ok: false, error: 'Resource sync timed out' };
+}
+
+async function connectToAddress(address, password) {
+    const modal = document.getElementById('connectModal');
+    const titleEl = document.getElementById('connectModalTitle');
+    const subEl = document.getElementById('connectModalSub');
+    const fillEl = document.getElementById('connectProgressFill');
+    const statsEl = document.getElementById('connectModalStats');
+    modal.style.display = 'flex';
+    titleEl.textContent = 'Downloading Server Resources';
+    subEl.textContent = 'Fetching manifest from ' + address + '...';
+    fillEl.style.width = '5%';
+    statsEl.textContent = 'Connecting...';
+
+    const syncRes = await waitForResourceSync(address, st => {
+        const total = st.totalFiles || 0;
+        const done = st.doneFiles || 0;
+        const pct = total > 0 ? Math.round((done * 100) / total) : 100;
+        fillEl.style.width = pct + '%';
+        subEl.textContent = st.currentResource ? `Downloading ${st.currentResource}: ${st.currentFile}` : 'Finalizing cache...';
+        statsEl.textContent = `${done} / ${total} files (${pct}%) • ${st.downloaded || 0} new, ${st.cached || 0} cached`;
+    });
+
+    if (!syncRes.ok) {
+        modal.style.display = 'none';
+        showToast('Resource download failed: ' + (syncRes.error || 'Unknown error'));
+        return;
+    }
+
+    titleEl.textContent = 'Entering Liberty City';
+    subEl.textContent = `Resources ready (${syncRes.downloaded} downloaded, ${syncRes.cached} cached). Connecting...`;
+    fillEl.style.width = '100%';
+
+    const res = await apiPost('/api/connect', { address, password });
+    setTimeout(() => { modal.style.display = 'none'; }, 500);
+    if (res.ok) {
+        showToast('Connecting to ' + address + '...');
+    } else {
+        showToast('Launch blocked: ' + (res.error || 'Unknown error'));
+    }
+    await refreshStatus();
+}
+
+async function refreshStatus() {
+    appStatus = await apiGet('/api/status');
+    document.getElementById('nickBadge').textContent = appStatus.nickname || 'Player';
+    document.getElementById('settingNickname').value = appStatus.nickname || '';
+    document.getElementById('settingGtaPath').value = appStatus.gtaPath || '';
+    document.getElementById('statGtaVer').textContent = appStatus.gtaFound ? appStatus.gtaVersion : 'Not Found';
+
+    const pill = document.getElementById('gtaStatusPill');
+    if (appStatus.gtaEmbedded) {
+        pill.textContent = 'GTA IV Active in Launcher';
+        pill.className = 'gta-pill ok';
+    } else if (appStatus.gtaPreloaded) {
+        pill.textContent = `GTA IV ${appStatus.gtaVersion} • Preloaded Ready`;
+        pill.className = 'gta-pill ok';
+    } else if (appStatus.gtaPreloading) {
+        pill.textContent = `Preloading GTA IV ${appStatus.gtaVersion}...`;
+        pill.className = 'gta-pill warn';
+    } else {
+        pill.textContent = appStatus.gtaCompatible ? `GTA IV ${appStatus.gtaVersion} Ready` : (appStatus.gtaStatus || 'GTA IV Not Found');
+        pill.className = 'gta-pill ' + (appStatus.gtaCompatible ? 'ok' : 'warn');
+    }
+
+    document.getElementById('diagGrid').innerHTML = `
+        <div><strong>GTA IV Found:</strong> ${appStatus.gtaFound}</div>
+        <div><strong>Compatible:</strong> ${appStatus.gtaCompatible}</div>
+        <div><strong>Client DLL Present:</strong> ${appStatus.clientDllFound}</div>
+        <div><strong>Server EXE Present:</strong> ${appStatus.serverExeFound}</div>`;
+    document.getElementById('logOutput').textContent = (appStatus.logs || []).join('\n');
+}
+
+async function refreshAll() {
+    await refreshStatus();
+    servers = await apiGet('/api/servers');
+    renderServerLists();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    if (window.location.search.includes('ingame=1')) {
+        document.body.classList.add('ingame');
+    }
+    const quitBtn = document.getElementById('btnQuitGame');
+    if (quitBtn) {
+        quitBtn.onclick = () => apiPost('/api/exit', {}).catch(() => {});
+    }
+    document.querySelectorAll('.nav-btn').forEach(btn => {
+        btn.onclick = () => switchView(btn.dataset.view);
+    });
+    document.getElementById('btnRefresh').onclick = refreshAll;
+    document.getElementById('serverSearch').oninput = renderServerLists;
+    document.getElementById('filterMode').onchange = renderServerLists;
+
+    document.getElementById('btnProbeDirect').onclick = async () => {
+        const addr = document.getElementById('directAddress').value.trim();
+        const res = await apiPost('/api/probe', { address: addr });
+        document.getElementById('directProbeResult').textContent = res.online
+            ? `Online: ${res.hostname} (${res.clients}/${res.maxclients} players, ${res.ping} ms)`
+            : `Server unreachable at ${addr}`;
+    };
+
+    document.getElementById('btnSyncDirect').onclick = async () => {
+        const addr = document.getElementById('directAddress').value.trim();
+        const stEl = document.getElementById('directProbeResult');
+        const res = await waitForResourceSync(addr, st => {
+            stEl.textContent = `Syncing ${st.doneFiles}/${st.totalFiles}: ${st.currentFile || ''}`;
+        });
+        stEl.textContent = res.ok
+            ? `Resources synced (${res.downloaded} new, ${res.cached} cached) -> ${res.cacheDir}`
+            : (res.error || 'Sync failed');
+    };
+
+    document.getElementById('btnConnectDirect').onclick = () => {
+        const addr = document.getElementById('directAddress').value.trim();
+        const pass = document.getElementById('directPassword').value;
+        connectToAddress(addr, pass);
+    };
+
+    document.getElementById('btnCreateServer').onclick = async () => {
+        const resources = Array.from(document.querySelectorAll('.res-chk:checked')).map(c => c.value);
+        const payload = {
+            hostname: document.getElementById('hostName').value.trim(),
+            gamemode: document.getElementById('hostMode').value.trim(),
+            port: parseInt(document.getElementById('hostPort').value, 10) || 30120,
+            maxclients: parseInt(document.getElementById('hostMaxClients').value, 10) || 32,
+            password: document.getElementById('hostPassword').value,
+            hour: parseInt(document.getElementById('hostHour').value, 10) || 12,
+            weather: parseInt(document.getElementById('hostWeather').value, 10) || 0,
+            resources,
+            startNow: true
+        };
+        const res = await apiPost('/api/create-server', payload);
+        document.getElementById('hostResult').textContent = res.ok
+            ? `Saved ${res.configPath}${res.started ? ' and started FourMServer.exe!' : ''}`
+            : (res.error || 'Failed to create server');
+        showToast(res.ok ? 'Server configured & started!' : 'Failed to start server');
+        setTimeout(refreshAll, 900);
+    };
+
+    document.getElementById('btnSaveSettings').onclick = async () => {
+        const nickname = document.getElementById('settingNickname').value.trim() || 'Player';
+        const gtaPath = document.getElementById('settingGtaPath').value.trim();
+        await apiPost('/api/settings', { nickname, gtaPath });
+        await refreshStatus();
+        document.getElementById('settingsStatus').textContent = appStatus.gtaStatus;
+        showToast('Settings saved');
+    };
+
+    document.getElementById('btnStartLocalServer').onclick = async () => {
+        const res = await apiPost('/api/start-server', {});
+        showToast(res.ok ? 'Local FourMServer.exe started' : res.error);
+        setTimeout(refreshAll, 800);
+    };
+
+    refreshAll();
+    setInterval(() => {
+        if (appStatus && appStatus.gtaPreloading && !appStatus.gtaPreloaded) {
+            refreshStatus();
+        }
+    }, 2500);
+});

@@ -1,0 +1,1521 @@
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <objbase.h>
+
+#include "nlohmann/json.hpp"
+#include "fourm/udp_socket.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr UINT WM_APP_ENTER_GAME = WM_APP + 1;
+constexpr UINT WM_APP_RESTORE_LAUNCHER = WM_APP + 2;
+constexpr UINT_PTR TIMER_EMBED_MONITOR = 1;
+
+struct EventRegistrationToken {
+    int64_t value;
+};
+
+struct COREWEBVIEW2_COLOR {
+    BYTE A;
+    BYTE R;
+    BYTE G;
+    BYTE B;
+};
+
+static const GUID IID_ICoreWebView2Controller2_Local =
+    {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}};
+
+struct ICoreWebView2;
+struct ICoreWebView2Controller;
+struct ICoreWebView2Controller2;
+struct ICoreWebView2Environment;
+
+struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Controller* createdController) = 0;
+};
+
+struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Environment* createdEnvironment) = 0;
+};
+
+struct ICoreWebView2 : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE get_Settings(IUnknown** settings) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Source(LPWSTR* uri) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Navigate(LPCWSTR uri) = 0;
+    virtual HRESULT STDMETHODCALLTYPE NavigateToString(LPCWSTR htmlContent) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_NavigationStarting(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_NavigationStarting(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_ContentLoading(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_ContentLoading(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_SourceChanged(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_SourceChanged(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_HistoryChanged(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_HistoryChanged(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_NavigationCompleted(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_NavigationCompleted(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_FrameNavigationStarting(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_FrameNavigationStarting(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_FrameNavigationCompleted(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_FrameNavigationCompleted(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_ScriptDialogOpening(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_ScriptDialogOpening(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_PermissionRequested(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_PermissionRequested(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_ProcessFailed(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_ProcessFailed(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE AddScriptToExecuteOnDocumentCreated(LPCWSTR, IUnknown*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RemoveScriptToExecuteOnDocumentCreated(LPCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ExecuteScript(LPCWSTR, IUnknown*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CapturePreview(int, IUnknown*, IUnknown*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reload() = 0;
+    virtual HRESULT STDMETHODCALLTYPE PostWebMessageAsJson(LPCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE PostWebMessageAsString(LPCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_WebMessageReceived(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_WebMessageReceived(EventRegistrationToken) = 0;
+};
+
+struct ICoreWebView2Controller : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE get_IsVisible(BOOL* isVisible) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IsVisible(BOOL isVisible) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Bounds(RECT* bounds) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Bounds(RECT bounds) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ZoomFactor(double* zoomFactor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_ZoomFactor(double zoomFactor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_ZoomFactorChanged(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_ZoomFactorChanged(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetBoundsAndZoomFactor(RECT bounds, double zoomFactor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE MoveFocus(int reason) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_MoveFocusRequested(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_MoveFocusRequested(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_GotFocus(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_GotFocus(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_LostFocus(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_LostFocus(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_AcceleratorKeyPressed(IUnknown*, EventRegistrationToken*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_AcceleratorKeyPressed(EventRegistrationToken) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ParentWindow(HWND* parentWindow) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_ParentWindow(HWND parentWindow) = 0;
+    virtual HRESULT STDMETHODCALLTYPE NotifyParentWindowPositionChanged() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_CoreWebView2(ICoreWebView2** coreWebView2) = 0;
+};
+
+struct ICoreWebView2Controller2 : public ICoreWebView2Controller {
+    virtual HRESULT STDMETHODCALLTYPE get_DefaultBackgroundColor(COREWEBVIEW2_COLOR* backgroundColor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_DefaultBackgroundColor(COREWEBVIEW2_COLOR backgroundColor) = 0;
+};
+
+struct ICoreWebView2Environment : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateCoreWebView2Controller(
+        HWND parentWindow, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler* handler) = 0;
+};
+
+using CreateWebViewEnvFn = HRESULT(STDAPICALLTYPE*)(
+    bool checkEdgeDevOverrides, int runtimeType, PCWSTR userDataFolder,
+    IUnknown* environmentOptions, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* handler);
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+HMODULE LoadLauncherWebViewDll() {
+    const wchar_t* bases[] = {
+        L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application",
+        L"C:\\Program Files\\Microsoft\\EdgeWebView\\Application"
+    };
+    for (const wchar_t* base : bases) {
+        std::error_code ec;
+        if (!fs::exists(base, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(base, ec)) {
+            if (!entry.is_directory()) continue;
+            fs::path candidate = entry.path() / "EBWebView" / "x64" / "EmbeddedBrowserWebView.dll";
+            if (fs::exists(candidate, ec)) {
+                HMODULE mod = LoadLibraryW(candidate.c_str());
+                if (mod) return mod;
+            }
+        }
+    }
+    return nullptr;
+}
+
+template <typename Fn>
+class LauncherComHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
+public:
+    explicit LauncherComHandler(Fn fn) : fn_(std::move(fn)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = --ref_;
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Environment* env) override {
+        fn_(hr, env);
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    Fn fn_;
+};
+
+template <typename Fn>
+class LauncherCtrlHandler final : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
+public:
+    explicit LauncherCtrlHandler(Fn fn) : fn_(std::move(fn)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = --ref_;
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* ctrl) override {
+        fn_(hr, ctrl);
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    Fn fn_;
+};
+
+std::set<DWORD> FindAllGtaPids() {
+    std::set<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"GTAIV.exe") == 0) {
+                pids.insert(pe.th32ProcessID);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pids;
+}
+
+struct EnumGtaWndCtx {
+    DWORD pid = 0;
+    HWND best = nullptr;
+};
+
+BOOL CALLBACK EnumGtaWindowProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<EnumGtaWndCtx*>(lParam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (GetParent(hwnd) != nullptr) return TRUE;
+
+    wchar_t cls[128] = {};
+    GetClassNameW(hwnd, cls, 128);
+    if (_wcsicmp(cls, L"grcWindow") == 0) {
+        ctx->best = hwnd;
+        return FALSE;
+    }
+    if (_wcsicmp(cls, L"IME") == 0 || _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
+        wcsstr(cls, L"Chrome") != nullptr || wcsstr(cls, L"Edge") != nullptr) {
+        return TRUE;
+    }
+    RECT rc{};
+    GetWindowRect(hwnd, &rc);
+    if ((rc.right - rc.left) >= 200 && (rc.bottom - rc.top) >= 200 && !ctx->best) {
+        ctx->best = hwnd;
+    }
+    return TRUE;
+}
+
+HWND FindGtaWindowByPid(DWORD pid) {
+    if (!pid) return nullptr;
+    EnumGtaWndCtx ctx{pid, nullptr};
+    EnumWindows(EnumGtaWindowProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
+}
+
+struct LauncherConfig {
+    std::string nickname = "Player";
+    std::string gtaPath;
+    std::vector<std::string> favorites = {"127.0.0.1:30120"};
+    std::vector<std::string> recents;
+    std::string discoveryUrl;
+};
+
+struct GtaInstallInfo {
+    bool found = false;
+    bool compatible = false;
+    bool isX86 = false;
+    std::string path;
+    std::string exePath;
+    std::string version = "Not Found";
+    std::string statusMessage;
+};
+
+std::string ReadRegistryStr(HKEY root, const char* subkey, const char* valueName) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExA(root, subkey, 0, KEY_READ | KEY_WOW64_32KEY, &hKey) != ERROR_SUCCESS) {
+        return {};
+    }
+    char buf[MAX_PATH] = {};
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    std::string out;
+    if (RegQueryValueExA(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS && type == REG_SZ) {
+        out = buf;
+    }
+    RegCloseKey(hKey);
+    return out;
+}
+
+GtaInstallInfo InspectGtaDirectory(const std::string& dir) {
+    GtaInstallInfo info;
+    info.path = dir;
+    if (dir.empty()) {
+        info.statusMessage = "No GTA IV directory configured.";
+        return info;
+    }
+    fs::path exe = fs::path(dir) / "GTAIV.exe";
+    if (!fs::exists(exe)) {
+        info.statusMessage = "GTAIV.exe not found in: " + dir;
+        return info;
+    }
+    info.found = true;
+    info.exePath = exe.string();
+
+    // Verify x86 PE machine header
+    std::ifstream f(exe, std::ios::binary);
+    if (f.is_open()) {
+        IMAGE_DOS_HEADER dos{};
+        f.read(reinterpret_cast<char*>(&dos), sizeof(dos));
+        if (dos.e_magic == IMAGE_DOS_SIGNATURE) {
+            f.seekg(dos.e_lfanew, std::ios::beg);
+            DWORD sig = 0;
+            IMAGE_FILE_HEADER fh{};
+            f.read(reinterpret_cast<char*>(&sig), sizeof(sig));
+            f.read(reinterpret_cast<char*>(&fh), sizeof(fh));
+            if (sig == IMAGE_NT_SIGNATURE && fh.Machine == IMAGE_FILE_MACHINE_I386) {
+                info.isX86 = true;
+            }
+        }
+    }
+
+    DWORD dummy = 0;
+    DWORD vsz = GetFileVersionInfoSizeA(info.exePath.c_str(), &dummy);
+    if (vsz > 0) {
+        std::vector<uint8_t> buf(vsz);
+        if (GetFileVersionInfoA(info.exePath.c_str(), 0, vsz, buf.data())) {
+            VS_FIXEDFILEINFO* ffi = nullptr;
+            UINT len = 0;
+            if (VerQueryValueA(buf.data(), "\\", reinterpret_cast<LPVOID*>(&ffi), &len) && ffi) {
+                std::ostringstream oss;
+                oss << HIWORD(ffi->dwFileVersionMS) << "."
+                    << LOWORD(ffi->dwFileVersionMS) << "."
+                    << HIWORD(ffi->dwFileVersionLS) << "."
+                    << LOWORD(ffi->dwFileVersionLS);
+                info.version = oss.str();
+            }
+        }
+    }
+
+    if (!info.isX86) {
+        info.statusMessage = "Invalid architecture (expected x86 GTAIV.exe)";
+    } else if (info.version == "1.0.7.0" || info.version == "1.0.8.0" || info.version == "1.0.4.0" || info.version.rfind("1.2.0.", 0) == 0) {
+        info.compatible = true;
+        info.statusMessage = "Compatible GTA IV installation (" + info.version + ")";
+    } else {
+        info.compatible = false;
+        info.statusMessage = "Unsupported GTA IV version (" + info.version + ")";
+    }
+    return info;
+}
+
+GtaInstallInfo AutoDetectGtaIV(const std::string& configuredPath) {
+    if (!configuredPath.empty()) {
+        auto res = InspectGtaDirectory(configuredPath);
+        if (res.found) return res;
+    }
+
+    std::vector<std::string> candidates;
+    std::string reg = ReadRegistryStr(HKEY_LOCAL_MACHINE, "SOFTWARE\\Rockstar Games\\Grand Theft Auto IV", "InstallFolder");
+    if (!reg.empty()) candidates.push_back(reg);
+
+    std::string steam = ReadRegistryStr(HKEY_LOCAL_MACHINE, "SOFTWARE\\Valve\\Steam", "InstallPath");
+    if (!steam.empty()) {
+        candidates.push_back((fs::path(steam) / "steamapps/common/Grand Theft Auto IV/GTAIV").string());
+    }
+    candidates.push_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Grand Theft Auto IV\\GTAIV");
+    candidates.push_back("C:\\Program Files\\Rockstar Games\\Grand Theft Auto IV");
+
+    for (const auto& c : candidates) {
+        auto res = InspectGtaDirectory(c);
+        if (res.found) return res;
+    }
+    return InspectGtaDirectory(configuredPath);
+}
+
+void LoadConfig(const std::string& path, LauncherConfig& cfg) {
+    std::ifstream f(path);
+    if (!f.is_open()) return;
+    try {
+        auto j = nlohmann::json::parse(f);
+        cfg.nickname = j.value("nickname", cfg.nickname);
+        cfg.gtaPath = j.value("gtaPath", cfg.gtaPath);
+        cfg.discoveryUrl = j.value("discoveryUrl", cfg.discoveryUrl);
+        if (j.contains("favorites") && j["favorites"].is_array()) {
+            cfg.favorites = j["favorites"].get<std::vector<std::string>>();
+        }
+        if (j.contains("recents") && j["recents"].is_array()) {
+            cfg.recents = j["recents"].get<std::vector<std::string>>();
+        }
+    } catch (...) {}
+}
+
+void SaveConfig(const std::string& path, const LauncherConfig& cfg) {
+    nlohmann::json j;
+    j["nickname"] = cfg.nickname;
+    j["gtaPath"] = cfg.gtaPath;
+    j["discoveryUrl"] = cfg.discoveryUrl;
+    j["favorites"] = cfg.favorites;
+    j["recents"] = cfg.recents;
+    std::ofstream f(path);
+    if (f.is_open()) f << j.dump(2);
+}
+
+bool HttpGetRaw(const std::string& host, uint16_t port, const std::string& reqPath, std::string& outBody, uint64_t* outPingMs = nullptr) {
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    std::string portStr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+        return false;
+    }
+
+    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        return false;
+    }
+
+    DWORD timeoutMs = 800;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
+    uint64_t t0 = fourm::UdpSocket::NowMs();
+    bool ok = false;
+    if (connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0) {
+        if (outPingMs) *outPingMs = fourm::UdpSocket::NowMs() - t0;
+        std::string req = "GET " + reqPath + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+        send(s, req.data(), static_cast<int>(req.size()), 0);
+        std::string resp;
+        char buf[8192];
+        int r = 0;
+        while ((r = recv(s, buf, sizeof(buf), 0)) > 0) {
+            resp.append(buf, r);
+        }
+        auto bodyPos = resp.find("\r\n\r\n");
+        if (r == 0 && bodyPos != std::string::npos && resp.rfind("HTTP/1.1 200", 0) == 0) {
+            outBody = resp.substr(bodyPos + 4);
+            ok = true;
+        }
+    }
+    closesocket(s);
+    freeaddrinfo(res);
+    return ok;
+}
+
+nlohmann::json ProbeHttpServer(const std::string& address) {
+    nlohmann::json out;
+    out["address"] = address;
+    out["online"] = false;
+    out["ping"] = -1;
+
+    std::string host = address;
+    uint16_t port = 30120;
+    auto colon = address.rfind(':');
+    if (colon != std::string::npos) {
+        host = address.substr(0, colon);
+        try {
+            port = static_cast<uint16_t>(std::stoi(address.substr(colon + 1)));
+        } catch (...) {
+            return out;
+        }
+    }
+
+    std::string body;
+    uint64_t ping = 0;
+    if (HttpGetRaw(host, port, "/info.json", body, &ping)) {
+        try {
+            auto info = nlohmann::json::parse(body);
+            out["online"] = true;
+            out["ping"] = ping;
+            out["hostname"] = info.value("hostname", address);
+            out["gamemode"] = info.value("gamemode", "Unknown");
+            out["tags"] = info.value("tags", "");
+            out["clients"] = info.value("clients", 0);
+            out["maxclients"] = info.value("maxclients", 32);
+            out["password"] = info.value("password", false);
+            out["game"] = info.value("game", "gta4");
+        } catch (...) {}
+    }
+    return out;
+}
+
+std::string MimeTypeForExt(const std::string& ext) {
+    if (ext == ".html") return "text/html; charset=utf-8";
+    if (ext == ".css") return "text/css; charset=utf-8";
+    if (ext == ".js") return "application/javascript; charset=utf-8";
+    if (ext == ".json") return "application/json; charset=utf-8";
+    if (ext == ".svg") return "image/svg+xml";
+    if (ext == ".png") return "image/png";
+    if (ext == ".ico") return "image/x-icon";
+    return "application/octet-stream";
+}
+
+void SendHttpResponse(SOCKET c, const std::string& status, const std::string& contentType, const std::string& body) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << status << "\r\n"
+        << "Content-Type: " << contentType << "\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Cache-Control: no-store\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    std::string raw = oss.str();
+    send(c, raw.data(), static_cast<int>(raw.size()), 0);
+}
+
+fs::path ResolveUiDir(const fs::path& exeDir) {
+    std::vector<fs::path> candidates = {
+        exeDir / "ui",
+        exeDir / "../ui",
+        exeDir / "../../client/ui",
+        fs::current_path() / "client/ui",
+        fs::current_path() / "ui"
+    };
+    for (const auto& p : candidates) {
+        if (fs::exists(p / "index.html")) return fs::weakly_canonical(p);
+    }
+    return exeDir / "ui";
+}
+
+struct LauncherRuntime {
+    std::mutex stateMutex;
+    std::mutex launchMutex;
+    LauncherConfig cfg;
+    std::string cfgPath;
+    fs::path exeDir;
+    fs::path uiDir;
+    std::vector<std::string> logs;
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> gtaPreloading{false};
+    std::atomic<bool> gtaPreloaded{false};
+    std::atomic<bool> gtaEmbedded{false};
+    std::atomic<bool> wantEmbed{false};
+    std::atomic<DWORD> gtaPid{0};
+    std::string connectTitle;
+    HANDLE hGtaProcess = nullptr;
+    HWND launcherHwnd = nullptr;
+    HWND gtaHwnd = nullptr;
+    HANDLE hConnectEvent = nullptr;
+
+    // WebView2 UI host state (main UI thread only)
+    HMODULE webViewDll = nullptr;
+    ICoreWebView2Environment* wvEnv = nullptr;
+    ICoreWebView2Controller* wvController = nullptr;
+    ICoreWebView2* wvWebView = nullptr;
+    bool usingExternalEdgeFallback = false;
+    std::string launchUrl;
+
+    bool IsTrackedGtaAlive() {
+        if (!hGtaProcess) return false;
+        if (WaitForSingleObject(hGtaProcess, 0) == WAIT_TIMEOUT) return true;
+        CloseHandle(hGtaProcess);
+        hGtaProcess = nullptr;
+        gtaPid.store(0);
+        gtaPreloaded.store(false);
+        return false;
+    }
+
+    void AppendLog(const std::string& msg) {
+        std::lock_guard<std::mutex> lk(stateMutex);
+        logs.push_back(msg);
+        if (logs.size() > 200) logs.erase(logs.begin());
+    }
+};
+
+LauncherRuntime* g_rt = nullptr;
+
+void UpdateWebViewBounds() {
+    if (!g_rt || !g_rt->launcherHwnd) return;
+    RECT rc{};
+    GetClientRect(g_rt->launcherHwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    if (g_rt->gtaEmbedded.load() && g_rt->gtaHwnd && IsWindow(g_rt->gtaHwnd)) {
+        SetWindowPos(g_rt->gtaHwnd, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    } else if (g_rt->wvController) {
+        g_rt->wvController->put_Bounds(rc);
+    }
+}
+
+void FocusEmbeddedGta() {
+    if (!g_rt || !g_rt->gtaEmbedded.load() || !g_rt->gtaHwnd || !IsWindow(g_rt->gtaHwnd)) return;
+    DWORD curTid = GetCurrentThreadId();
+    DWORD gtaTid = GetWindowThreadProcessId(g_rt->gtaHwnd, nullptr);
+    bool attached = gtaTid && gtaTid != curTid && AttachThreadInput(curTid, gtaTid, TRUE);
+    SetFocus(g_rt->gtaHwnd);
+    if (attached) AttachThreadInput(curTid, gtaTid, FALSE);
+}
+
+bool LaunchInjectorCaptureGta(const GtaInstallInfo& gta, const fs::path& exeDir, bool hidden, DWORD& outPid, bool& outNeedsElevation, std::string& outErr) {
+    fs::path inj = fs::exists(exeDir / "FourMInjector.exe") ? (exeDir / "FourMInjector.exe") : (exeDir / "../x86/FourMInjector.exe");
+    fs::path dll = fs::exists(exeDir / "FourMClient.dll") ? (exeDir / "FourMClient.dll") : (exeDir / "../x86/FourMClient.dll");
+    if (!fs::exists(inj) || !fs::exists(dll)) {
+        outErr = "FourMInjector.exe or FourMClient.dll missing";
+        return false;
+    }
+
+    std::set<DWORD> beforePids = FindAllGtaPids();
+    std::string cmdLine = "\"" + inj.string() + "\" \"" + gta.exePath + "\" \"" + dll.string() + "\" \"" + gta.path + "\"";
+    if (hidden) cmdLine += " --hidden";
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, gta.path.c_str(), &si, &pi)) {
+        outErr = "Failed to start FourMInjector.exe (err=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD exitCode = 0;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (exitCode == 3) {
+        outNeedsElevation = true;
+        if (!hidden) {
+            std::string args = "\"" + gta.exePath + "\" \"" + dll.string() + "\" \"" + gta.path + "\"";
+            ShellExecuteA(nullptr, "runas", inj.string().c_str(), args.c_str(), gta.path.c_str(), SW_SHOWNORMAL);
+            return true;
+        }
+        outErr = "GTA IV requires administrator elevation";
+        return false;
+    }
+    if (exitCode != 0) {
+        outErr = "FourMInjector.exe failed (code " + std::to_string(exitCode) + ")";
+        return false;
+    }
+
+    for (int i = 0; i < 40; ++i) {
+        for (DWORD pid : FindAllGtaPids()) {
+            if (beforePids.find(pid) == beforePids.end()) {
+                outPid = pid;
+                return true;
+            }
+        }
+        Sleep(50);
+    }
+    return true;
+}
+
+void StartPreloadThread() {
+    if (!g_rt) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    if (!g_rt->running.load()) return;
+
+    GtaInstallInfo gta;
+    std::string nick;
+    {
+        std::lock_guard<std::mutex> lk(g_rt->stateMutex);
+        gta = AutoDetectGtaIV(g_rt->cfg.gtaPath);
+        nick = g_rt->cfg.nickname;
+    }
+    if (!gta.found || !gta.compatible) return;
+
+    std::lock_guard<std::mutex> launchLk(g_rt->launchMutex);
+    if (g_rt->IsTrackedGtaAlive() || !g_rt->running.load()) return;
+
+    g_rt->gtaPreloading.store(true);
+    g_rt->AppendLog("Preloading GTA IV in background...");
+
+    nlohmann::json preloadCfg = {
+        {"host", "127.0.0.1"},
+        {"port", 30120},
+        {"nickname", nick},
+        {"password", ""},
+        {"cacheDir", ""},
+        {"autoConnect", false},
+        {"preloadMode", true}
+    };
+    {
+        std::ofstream cf((fs::path(gta.path) / "fourm_connect.json").string());
+        cf << preloadCfg.dump(2);
+    }
+
+    DWORD pid = 0;
+    bool needsElev = false;
+    std::string err;
+    if (LaunchInjectorCaptureGta(gta, g_rt->exeDir, true, pid, needsElev, err) && pid != 0) {
+        g_rt->gtaPid.store(pid);
+        g_rt->hGtaProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+        // Let GTA IV initialize D3D9 & FourMClient.dll hooks
+        for (int i = 0; i < 45 && g_rt->running.load(); ++i) {
+            if (!g_rt->IsTrackedGtaAlive() || g_rt->wantEmbed.load() || g_rt->gtaEmbedded.load()) break;
+            Sleep(100);
+        }
+        if (g_rt->IsTrackedGtaAlive()) {
+            g_rt->gtaPreloaded.store(true);
+            g_rt->AppendLog("GTA IV preloaded and ready (pid=" + std::to_string(pid) + ")");
+        }
+    } else if (!err.empty()) {
+        g_rt->AppendLog("Background preload skipped: " + err);
+    }
+    g_rt->gtaPreloading.store(false);
+}
+
+void OpenExternalEdgeFallback(const std::string& url) {
+    if (!g_rt || g_rt->usingExternalEdgeFallback) return;
+    g_rt->usingExternalEdgeFallback = true;
+    fs::path edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    if (!fs::exists(edgePath)) edgePath = "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe";
+    if (fs::exists(edgePath)) {
+        std::string args = "--app=" + url + " --window-size=1280,820";
+        ShellExecuteA(nullptr, "open", edgePath.string().c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+    } else {
+        ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    if (g_rt->launcherHwnd) ShowWindow(g_rt->launcherHwnd, SW_HIDE);
+}
+
+void InitLauncherWebView2(HWND hwnd, const fs::path& exeDir, const std::string& url) {
+    g_rt->webViewDll = LoadLauncherWebViewDll();
+    if (!g_rt->webViewDll) {
+        OpenExternalEdgeFallback(url);
+        return;
+    }
+    auto fnCreate = reinterpret_cast<CreateWebViewEnvFn>(
+        GetProcAddress(g_rt->webViewDll, "CreateCoreWebView2EnvironmentWithOptions"));
+    if (!fnCreate) {
+        OpenExternalEdgeFallback(url);
+        return;
+    }
+
+    std::wstring userData = (exeDir / "webview_launcher_data").wstring();
+    std::error_code ec;
+    fs::create_directories(userData, ec);
+
+    auto* envHandler = new LauncherComHandler([hwnd, url](HRESULT hr, ICoreWebView2Environment* env) {
+        if (FAILED(hr) || !env || !g_rt || !IsWindow(hwnd)) {
+            OpenExternalEdgeFallback(url);
+            return;
+        }
+        g_rt->wvEnv = env;
+        g_rt->wvEnv->AddRef();
+
+        auto* ctrlHandler = new LauncherCtrlHandler([hwnd, url](HRESULT chr, ICoreWebView2Controller* ctrl) {
+            if (FAILED(chr) || !ctrl || !g_rt || !IsWindow(hwnd)) {
+                OpenExternalEdgeFallback(url);
+                return;
+            }
+            g_rt->wvController = ctrl;
+            g_rt->wvController->AddRef();
+
+            ICoreWebView2Controller2* ctrl2 = nullptr;
+            if (SUCCEEDED(ctrl->QueryInterface(IID_ICoreWebView2Controller2_Local, reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+                ctrl2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, 11, 15, 23});
+                ctrl2->Release();
+            }
+
+            ctrl->get_CoreWebView2(&g_rt->wvWebView);
+            UpdateWebViewBounds();
+            ctrl->put_IsVisible(g_rt->wantEmbed.load() || g_rt->gtaEmbedded.load() ? FALSE : TRUE);
+            if (g_rt->wvWebView) {
+                g_rt->wvWebView->Navigate(Utf8ToWide(url).c_str());
+            }
+        });
+        env->CreateCoreWebView2Controller(hwnd, ctrlHandler);
+        ctrlHandler->Release();
+    });
+
+    HRESULT hr = fnCreate(false, 2, userData.c_str(), nullptr, envHandler);
+    envHandler->Release();
+    if (FAILED(hr)) {
+        OpenExternalEdgeFallback(url);
+    }
+}
+
+LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) {
+            UpdateWebViewBounds();
+            if (g_rt && g_rt->wvController && !g_rt->gtaEmbedded.load()) {
+                g_rt->wvController->NotifyParentWindowPositionChanged();
+            }
+        }
+        return 0;
+
+    case WM_MOVE:
+        if (g_rt && g_rt->wvController && !g_rt->gtaEmbedded.load()) {
+            g_rt->wvController->NotifyParentWindowPositionChanged();
+        }
+        return 0;
+
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) != WA_INACTIVE && g_rt) {
+            if (g_rt->gtaEmbedded.load()) {
+                FocusEmbeddedGta();
+            } else if (g_rt->wvController && !g_rt->wantEmbed.load()) {
+                g_rt->wvController->MoveFocus(0);
+            }
+        }
+        return 0;
+
+    case WM_SETFOCUS:
+        if (g_rt) {
+            if (g_rt->gtaEmbedded.load()) {
+                FocusEmbeddedGta();
+            } else if (g_rt->wvController && !g_rt->wantEmbed.load()) {
+                g_rt->wvController->MoveFocus(0);
+            }
+        }
+        return 0;
+
+    case WM_APP_ENTER_GAME:
+        if (g_rt) {
+            g_rt->wantEmbed.store(true);
+            g_rt->gtaEmbedded.store(false);
+            g_rt->gtaHwnd = nullptr;
+            if (g_rt->wvController) {
+                g_rt->wvController->put_IsVisible(FALSE);
+            }
+            if (g_rt->usingExternalEdgeFallback) {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            std::string title;
+            {
+                std::lock_guard<std::mutex> lk(g_rt->stateMutex);
+                title = "FOURM — GTA IV (" + g_rt->connectTitle + ")";
+            }
+            SetWindowTextW(hwnd, Utf8ToWide(title).c_str());
+            SetTimer(hwnd, TIMER_EMBED_MONITOR, 100, nullptr);
+        }
+        return 0;
+
+    case WM_APP_RESTORE_LAUNCHER:
+        if (g_rt) {
+            KillTimer(hwnd, TIMER_EMBED_MONITOR);
+            g_rt->wantEmbed.store(false);
+            g_rt->gtaEmbedded.store(false);
+            g_rt->gtaPreloaded.store(false);
+            g_rt->gtaPreloading.store(false);
+            g_rt->gtaHwnd = nullptr;
+            g_rt->gtaPid.store(0);
+            if (g_rt->hGtaProcess) {
+                CloseHandle(g_rt->hGtaProcess);
+                g_rt->hGtaProcess = nullptr;
+            }
+            SetWindowTextW(hwnd, L"FOURM — GTA IV Multiplayer");
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            if (!g_rt->usingExternalEdgeFallback) {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                if (g_rt->wvController) {
+                    UpdateWebViewBounds();
+                    g_rt->wvController->put_IsVisible(TRUE);
+                    g_rt->wvController->MoveFocus(0);
+                }
+            }
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == TIMER_EMBED_MONITOR && g_rt) {
+            if (g_rt->hGtaProcess && WaitForSingleObject(g_rt->hGtaProcess, 0) == WAIT_OBJECT_0) {
+                PostMessageW(hwnd, WM_APP_RESTORE_LAUNCHER, 0, 0);
+                return 0;
+            }
+            auto applyEmbedChild = [&](HWND gta, bool firstAttach) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                int cw = rc.right - rc.left;
+                int ch = rc.bottom - rc.top;
+                if (cw <= 0 || ch <= 0) return;
+
+                LONG style = GetWindowLongW(gta, GWL_STYLE);
+                LONG exStyle = GetWindowLongW(gta, GWL_EXSTYLE);
+                LONG targetStyle = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_POPUP))
+                                   | WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
+                LONG targetExStyle = exStyle & ~(WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_APPWINDOW | WS_EX_TOOLWINDOW);
+
+                if (style != targetStyle) SetWindowLongW(gta, GWL_STYLE, targetStyle);
+                if (exStyle != targetExStyle) SetWindowLongW(gta, GWL_EXSTYLE, targetExStyle);
+
+                if (GetParent(gta) != hwnd) {
+                    SetLastError(0);
+                    SetParent(gta, hwnd);
+                    DWORD spErr = GetLastError();
+                    if (GetParent(gta) != hwnd && spErr == ERROR_ACCESS_DENIED) {
+                        g_rt->gtaHwnd = gta;
+                        g_rt->wantEmbed.store(false);
+                        ShowWindowAsync(gta, SW_SHOW);
+                        SetForegroundWindow(gta);
+                        ShowWindow(hwnd, SW_MINIMIZE);
+                        g_rt->AppendLog("GTA IV elevated; showing standalone game window");
+                        return;
+                    }
+                }
+                if (GetParent(gta) == hwnd) {
+                    SetWindowPos(gta, HWND_TOP, 0, 0, cw, ch,
+                                 SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+                    ShowWindowAsync(gta, SW_SHOW);
+                    if (firstAttach) {
+                        g_rt->gtaHwnd = gta;
+                        g_rt->gtaEmbedded.store(true);
+                        g_rt->wantEmbed.store(false);
+                        SetForegroundWindow(hwnd);
+                        FocusEmbeddedGta();
+                        g_rt->AppendLog("Embedded GTA IV inside Launcher window");
+                    }
+                }
+            };
+
+            if (g_rt->wantEmbed.load() && !g_rt->gtaEmbedded.load()) {
+                DWORD pid = g_rt->gtaPid.load();
+                if (pid != 0) {
+                    HWND gta = FindGtaWindowByPid(pid);
+                    if (gta && IsWindow(gta)) {
+                        applyEmbedChild(gta, true);
+                    }
+                }
+            } else if (g_rt->gtaEmbedded.load() && g_rt->gtaHwnd && IsWindow(g_rt->gtaHwnd)) {
+                HWND gta = g_rt->gtaHwnd;
+                RECT prc{}, crc{};
+                GetClientRect(hwnd, &prc);
+                GetWindowRect(gta, &crc);
+                POINT tl{crc.left, crc.top};
+                ScreenToClient(hwnd, &tl);
+                LONG st = GetWindowLongW(gta, GWL_STYLE);
+                if (GetParent(gta) != hwnd ||
+                    (st & (WS_CAPTION | WS_POPUP | WS_THICKFRAME)) != 0 ||
+                    tl.x != 0 || tl.y != 0 ||
+                    (crc.right - crc.left) != (prc.right - prc.left) ||
+                    (crc.bottom - crc.top) != (prc.bottom - prc.top)) {
+                    applyEmbedChild(gta, false);
+                }
+            }
+        }
+        return 0;
+
+    case WM_CLOSE:
+        if (g_rt) {
+            if (g_rt->hGtaProcess && WaitForSingleObject(g_rt->hGtaProcess, 0) == WAIT_TIMEOUT) {
+                if (g_rt->gtaHwnd && IsWindow(g_rt->gtaHwnd)) {
+                    PostMessageW(g_rt->gtaHwnd, WM_CLOSE, 0, 0);
+                    if (WaitForSingleObject(g_rt->hGtaProcess, 1500) == WAIT_TIMEOUT) {
+                        TerminateProcess(g_rt->hGtaProcess, 0);
+                    }
+                } else {
+                    TerminateProcess(g_rt->hGtaProcess, 0);
+                }
+            }
+        }
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    fourm::UdpSocket::InitPlatform();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    char exeBuf[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+    fs::path exeDir = fs::path(exeBuf).parent_path();
+    fs::path uiDir = ResolveUiDir(exeDir);
+    std::string cfgPath = (exeDir / "launcher_config.json").string();
+
+    LauncherConfig cfg;
+    LoadConfig(cfgPath, cfg);
+
+    if (argc >= 2 && std::string(argv[1]) == "--headless-check") {
+        auto gta = AutoDetectGtaIV(cfg.gtaPath);
+        auto probe = ProbeHttpServer("127.0.0.1:30120");
+        nlohmann::json report;
+        report["uiFound"] = fs::exists(uiDir / "index.html");
+        report["uiDir"] = uiDir.string();
+        report["gtaFound"] = gta.found;
+        report["gtaCompatible"] = gta.compatible;
+        report["gtaVersion"] = gta.version;
+        report["localServerProbe"] = probe;
+        std::cout << report.dump(2) << "\n";
+        CoUninitialize();
+        fourm::UdpSocket::ShutdownPlatform();
+        return report["uiFound"].get<bool>() ? 0 : 1;
+    }
+
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock == INVALID_SOCKET) {
+        CoUninitialize();
+        fourm::UdpSocket::ShutdownPlatform();
+        return 1;
+    }
+
+    uint16_t boundPort = 30890;
+    bool bound = false;
+    for (uint16_t p = 30890; p < 30910; ++p) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(p);
+        if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && listen(listenSock, 16) == 0) {
+            boundPort = p;
+            bound = true;
+            break;
+        }
+    }
+    if (!bound) {
+        closesocket(listenSock);
+        CoUninitialize();
+        fourm::UdpSocket::ShutdownPlatform();
+        return 1;
+    }
+
+    std::string url = "http://127.0.0.1:" + std::to_string(boundPort) + "/?ingame=1";
+    std::cout << "FourM Launcher HTTP API listening at " << url << "\n";
+
+    LauncherRuntime rt;
+    g_rt = &rt;
+    rt.cfg = cfg;
+    rt.cfgPath = cfgPath;
+    rt.exeDir = exeDir;
+    rt.uiDir = uiDir;
+    rt.launchUrl = url;
+    rt.logs.push_back("FourM in-game launcher started at " + url);
+    rt.hConnectEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\FourMConnectNow");
+
+    std::mutex syncMutex;
+    struct SyncProgressState {
+        bool active = false;
+        bool done = false;
+        bool ok = false;
+        int totalFiles = 0;
+        int doneFiles = 0;
+        int downloaded = 0;
+        int cached = 0;
+        std::string currentResource;
+        std::string currentFile;
+        std::string cacheDir;
+        std::string error;
+    } syncState;
+    std::thread syncThread;
+
+    // FiveM/CitizenIV mode: launch GTA IV visibly and host the Launcher UI directly inside GTA IV's WebView2 NUI overlay.
+    bool launchedGame = false;
+    {
+        auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
+        if (gta.found && gta.compatible) {
+            nlohmann::json initCfg = {
+                {"host", "127.0.0.1"},
+                {"port", 30120},
+                {"nickname", rt.cfg.nickname},
+                {"password", ""},
+                {"cacheDir", ""},
+                {"autoConnect", false},
+                {"preloadMode", true},
+                {"launcherUiUrl", url}
+            };
+            {
+                std::ofstream cf((fs::path(gta.path) / "fourm_connect.json").string());
+                cf << initCfg.dump(2);
+            }
+            DWORD pid = 0;
+            bool needsElev = false;
+            std::string errMsg;
+            if (LaunchInjectorCaptureGta(gta, exeDir, false, pid, needsElev, errMsg)) {
+                launchedGame = true;
+                if (pid != 0) {
+                    rt.gtaPid.store(pid);
+                    rt.hGtaProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+                    rt.gtaPreloaded.store(true);
+                    rt.AppendLog("Launched GTA IV with in-game Launcher UI (pid=" + std::to_string(pid) + ")");
+                } else {
+                    rt.AppendLog("Launched GTA IV with elevation; waiting for game session");
+                }
+            } else {
+                rt.AppendLog("GTA IV auto-launch skipped: " + errMsg);
+            }
+        }
+    }
+    if (!launchedGame) {
+        // Fallback if GTA IV folder is not configured yet so the user can still open Settings.
+        OpenExternalEdgeFallback("http://127.0.0.1:" + std::to_string(boundPort) + "/");
+    }
+
+    std::thread watchThread([&]() {
+        while (rt.running.load()) {
+            if (rt.hGtaProcess && WaitForSingleObject(rt.hGtaProcess, 350) == WAIT_OBJECT_0) {
+                rt.running.store(false);
+                closesocket(listenSock);
+                break;
+            }
+            Sleep(350);
+        }
+    });
+
+    while (rt.running.load()) {
+        SOCKET c = accept(listenSock, nullptr, nullptr);
+        if (c == INVALID_SOCKET) break;
+
+        char reqBuf[8192] = {};
+        int r = recv(c, reqBuf, sizeof(reqBuf) - 1, 0);
+        if (r > 0) {
+            std::string raw(reqBuf, r);
+            std::istringstream iss(raw);
+            std::string method, rawPath;
+            iss >> method >> rawPath;
+            auto qPos = rawPath.find('?');
+            std::string path = (qPos != std::string::npos) ? rawPath.substr(0, qPos) : rawPath;
+
+            std::string body;
+            auto bodyPos = raw.find("\r\n\r\n");
+            if (bodyPos != std::string::npos) body = raw.substr(bodyPos + 4);
+
+            if (path == "/api/status") {
+                std::lock_guard<std::mutex> lk(rt.stateMutex);
+                auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
+                nlohmann::json j;
+                j["nickname"] = rt.cfg.nickname;
+                j["gtaPath"] = gta.path;
+                j["gtaFound"] = gta.found;
+                j["gtaCompatible"] = gta.compatible;
+                j["gtaVersion"] = gta.version;
+                j["gtaStatus"] = gta.statusMessage;
+                j["gtaPreloading"] = rt.gtaPreloading.load();
+                j["gtaPreloaded"] = rt.gtaPreloaded.load();
+                j["gtaEmbedded"] = rt.gtaEmbedded.load();
+                j["favorites"] = rt.cfg.favorites;
+                j["recents"] = rt.cfg.recents;
+                j["logs"] = rt.logs;
+                j["clientDllFound"] = fs::exists(exeDir / "FourMClient.dll") || fs::exists(exeDir / "../x86/FourMClient.dll");
+                j["serverExeFound"] = fs::exists(exeDir / "FourMServer.exe");
+                SendHttpResponse(c, "200 OK", "application/json", j.dump());
+            } else if (path == "/api/servers") {
+                std::vector<std::string> favs, recs;
+                {
+                    std::lock_guard<std::mutex> lk(rt.stateMutex);
+                    favs = rt.cfg.favorites;
+                    recs = rt.cfg.recents;
+                }
+                nlohmann::json arr = nlohmann::json::array();
+                std::vector<std::string> all = favs;
+                for (const auto& rec : recs) {
+                    if (std::find(all.begin(), all.end(), rec) == all.end()) all.push_back(rec);
+                }
+                for (const auto& addr : all) {
+                    auto p = ProbeHttpServer(addr);
+                    p["favorite"] = (std::find(favs.begin(), favs.end(), addr) != favs.end());
+                    arr.push_back(p);
+                }
+                SendHttpResponse(c, "200 OK", "application/json", arr.dump());
+            } else if (path == "/api/probe" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::string addr = j.value("address", "127.0.0.1:30120");
+                    auto p = ProbeHttpServer(addr);
+                    SendHttpResponse(c, "200 OK", "application/json", p.dump());
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"error\":\"invalid_json\"}");
+                }
+            } else if (path == "/api/settings" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::string newNick;
+                    {
+                        std::lock_guard<std::mutex> lk(rt.stateMutex);
+                        if (j.contains("nickname")) rt.cfg.nickname = j["nickname"].get<std::string>();
+                        if (j.contains("gtaPath")) rt.cfg.gtaPath = j["gtaPath"].get<std::string>();
+                        SaveConfig(cfgPath, rt.cfg);
+                        newNick = rt.cfg.nickname;
+                    }
+                    rt.AppendLog("Saved settings (nickname=" + newNick + ")");
+                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"error\":\"invalid_json\"}");
+                }
+            } else if (path == "/api/favorites" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::string addr = j.value("address", "");
+                    bool add = j.value("add", true);
+                    if (!addr.empty()) {
+                        std::lock_guard<std::mutex> lk(rt.stateMutex);
+                        auto it = std::find(rt.cfg.favorites.begin(), rt.cfg.favorites.end(), addr);
+                        if (add && it == rt.cfg.favorites.end()) rt.cfg.favorites.push_back(addr);
+                        if (!add && it != rt.cfg.favorites.end()) rt.cfg.favorites.erase(it);
+                        SaveConfig(cfgPath, rt.cfg);
+                    }
+                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"error\":\"invalid_json\"}");
+                }
+            } else if (path == "/api/connect" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::string addr = j.value("address", "127.0.0.1:30120");
+                    std::string pass = j.value("password", "");
+                    std::string host = addr;
+                    int port = 30120;
+                    auto colon = addr.rfind(':');
+                    if (colon != std::string::npos) {
+                        host = addr.substr(0, colon);
+                        port = std::stoi(addr.substr(colon + 1));
+                    }
+
+                    GtaInstallInfo gta;
+                    std::string nick;
+                    {
+                        std::lock_guard<std::mutex> lk(rt.stateMutex);
+                        if (std::find(rt.cfg.recents.begin(), rt.cfg.recents.end(), addr) == rt.cfg.recents.end()) {
+                            rt.cfg.recents.insert(rt.cfg.recents.begin(), addr);
+                            if (rt.cfg.recents.size() > 10) rt.cfg.recents.resize(10);
+                            SaveConfig(cfgPath, rt.cfg);
+                        }
+                        gta = AutoDetectGtaIV(rt.cfg.gtaPath);
+                        nick = rt.cfg.nickname;
+                        rt.connectTitle = addr;
+                    }
+
+                    if (!gta.found || !gta.compatible) {
+                        nlohmann::json err = {{"ok", false}, {"error", gta.statusMessage}};
+                        rt.AppendLog("Launch blocked: " + gta.statusMessage);
+                        SendHttpResponse(c, "200 OK", "application/json", err.dump());
+                    } else {
+                        std::lock_guard<std::mutex> launchLk(rt.launchMutex);
+                        std::string safeFolder = addr;
+                        for (char& ch : safeFolder) if (ch == ':' || ch == '/' || ch == '\\') ch = '_';
+                        fs::path cacheRoot = exeDir / "cache" / safeFolder;
+
+                        // Write fourm_connect.json beside GTAIV.exe
+                        nlohmann::json connCfg = {
+                            {"host", host},
+                            {"port", port},
+                            {"nickname", nick},
+                            {"password", pass},
+                            {"cacheDir", cacheRoot.string()},
+                            {"autoConnect", true},
+                            {"preloadMode", false},
+                            {"launcherUiUrl", url}
+                        };
+                        std::ofstream cf((fs::path(gta.path) / "fourm_connect.json").string());
+                        cf << connCfg.dump(2);
+                        cf.close();
+
+                        if (rt.IsTrackedGtaAlive()) {
+                            if (rt.hConnectEvent) SetEvent(rt.hConnectEvent);
+                            rt.AppendLog("Connecting in-game GTA IV -> " + addr);
+                            SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true,\"inGame\":true}");
+                        } else {
+                            DWORD pid = 0;
+                            bool needsElev = false;
+                            std::string errMsg;
+                            if (!LaunchInjectorCaptureGta(gta, exeDir, false, pid, needsElev, errMsg)) {
+                                rt.AppendLog(errMsg);
+                                SendHttpResponse(c, "200 OK", "application/json",
+                                    nlohmann::json({{"ok", false}, {"error", errMsg}}).dump());
+                            } else {
+                                if (pid != 0) {
+                                    rt.gtaPid.store(pid);
+                                    rt.hGtaProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+                                }
+                                if (rt.hConnectEvent) SetEvent(rt.hConnectEvent);
+                                rt.AppendLog((needsElev ? "Requested elevation to launch GTA IV -> " : "Launched GTA IV -> ") + addr);
+                                SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                            }
+                        }
+                    }
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"error\":\"connect_failed\"}");
+                }
+            } else if (path == "/api/sync-status" && method == "GET") {
+                std::lock_guard<std::mutex> lk(syncMutex);
+                nlohmann::json sj = {
+                    {"active", syncState.active},
+                    {"done", syncState.done},
+                    {"ok", syncState.ok},
+                    {"totalFiles", syncState.totalFiles},
+                    {"doneFiles", syncState.doneFiles},
+                    {"downloaded", syncState.downloaded},
+                    {"cached", syncState.cached},
+                    {"currentResource", syncState.currentResource},
+                    {"currentFile", syncState.currentFile},
+                    {"cacheDir", syncState.cacheDir},
+                    {"error", syncState.error}
+                };
+                SendHttpResponse(c, "200 OK", "application/json", sj.dump());
+            } else if (path == "/api/sync-resources" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::string addr = j.value("address", "127.0.0.1:30120");
+                    std::string host = addr;
+                    uint16_t port = 30120;
+                    auto colon = addr.rfind(':');
+                    if (colon != std::string::npos) {
+                        host = addr.substr(0, colon);
+                        port = static_cast<uint16_t>(std::stoi(addr.substr(colon + 1)));
+                    }
+
+                    if (syncThread.joinable()) {
+                        syncThread.join();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(syncMutex);
+                        syncState = SyncProgressState{};
+                        syncState.active = true;
+                        syncState.currentResource = "manifest";
+                        syncState.currentFile = "resources.json";
+                    }
+
+                    syncThread = std::thread([&, addr, host, port]() {
+                        std::string resManifestRaw;
+                        if (!HttpGetRaw(host, port, "/resources.json", resManifestRaw)) {
+                            std::lock_guard<std::mutex> lk(syncMutex);
+                            syncState.active = false;
+                            syncState.done = true;
+                            syncState.ok = false;
+                            syncState.error = "Server /resources.json unreachable";
+                            return;
+                        }
+                        try {
+                            auto resArr = nlohmann::json::parse(resManifestRaw);
+                            std::string safeFolder = addr;
+                            for (char& ch : safeFolder) if (ch == ':' || ch == '/' || ch == '\\') ch = '_';
+                            fs::path cacheRoot = exeDir / "cache" / safeFolder;
+                            std::error_code ec;
+                            fs::create_directories(cacheRoot, ec);
+                            if (ec || !resArr.is_array()) throw std::runtime_error("Invalid resource manifest or cache");
+
+                            int totalFiles = 0;
+                            for (const auto& resObj : resArr) {
+                                if (resObj.contains("files") && resObj["files"].is_array()) {
+                                    totalFiles += static_cast<int>(resObj["files"].size());
+                                }
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(syncMutex);
+                                syncState.totalFiles = totalFiles;
+                                syncState.cacheDir = cacheRoot.string();
+                            }
+
+                            int downloaded = 0, cached = 0, doneFiles = 0;
+                            for (const auto& resObj : resArr) {
+                                std::string resName = resObj.value("name", "");
+                                if (resName.empty() || resName == "." || resName == ".." ||
+                                    resName.find_first_of("/\\:") != std::string::npos || !resObj.contains("files"))
+                                    throw std::runtime_error("Invalid resource name");
+                                for (const auto& fObj : resObj["files"]) {
+                                    std::string rel = fObj.value("path", "");
+                                    uint64_t expectedHash = fObj.value("hash", uint64_t(0));
+                                    {
+                                        std::lock_guard<std::mutex> lk(syncMutex);
+                                        syncState.currentResource = resName;
+                                        syncState.currentFile = rel;
+                                    }
+                                    if (rel.empty() || rel.find("..") != std::string::npos ||
+                                        rel.find(':') != std::string::npos || fs::path(rel).has_root_path())
+                                        throw std::runtime_error("Invalid resource file path");
+                                    {
+                                        fs::path localFile = cacheRoot / resName / rel;
+                                        bool match = false;
+                                        if (fs::exists(localFile)) {
+                                            std::ifstream lf(localFile, std::ios::binary);
+                                            std::string existing((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+                                            uint64_t h = 14695981039346656037ULL;
+                                            for (unsigned char ch : existing) { h ^= ch; h *= 1099511628211ULL; }
+                                            if (h == expectedHash) match = true;
+                                        }
+                                        if (match) {
+                                            cached++;
+                                        } else {
+                                            std::string fileBytes;
+                                            if (HttpGetRaw(host, port, "/files/" + resName + "/" + rel, fileBytes)) {
+                                                uint64_t h = 14695981039346656037ULL;
+                                                for (unsigned char ch : fileBytes) { h ^= ch; h *= 1099511628211ULL; }
+                                                if (h != expectedHash) throw std::runtime_error("Resource checksum mismatch");
+                                                fs::create_directories(localFile.parent_path(), ec);
+                                                std::ofstream outF(localFile, std::ios::binary);
+                                                outF.write(fileBytes.data(), static_cast<std::streamsize>(fileBytes.size()));
+                                                outF.close();
+                                                if (!outF) throw std::runtime_error("Resource write failed");
+                                                downloaded++;
+                                            } else throw std::runtime_error("Resource download failed");
+                                        }
+                                    }
+                                    doneFiles++;
+                                    {
+                                        std::lock_guard<std::mutex> lk(syncMutex);
+                                        syncState.doneFiles = doneFiles;
+                                        syncState.downloaded = downloaded;
+                                        syncState.cached = cached;
+                                    }
+                                }
+                            }
+
+                            std::ofstream mf(cacheRoot / "resources_manifest.json", std::ios::binary);
+                            mf << resManifestRaw;
+                            mf.close();
+                            if (!mf) throw std::runtime_error("Manifest write failed");
+                            std::lock_guard<std::mutex> lk(syncMutex);
+                            syncState.active = false;
+                            syncState.done = true;
+                            syncState.ok = true;
+                            syncState.cacheDir = cacheRoot.string();
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(syncMutex);
+                            syncState.active = false;
+                            syncState.done = true;
+                            syncState.ok = false;
+                            syncState.error = "Resource sync failed: " + syncState.currentResource + "/" + syncState.currentFile;
+                        }
+                    });
+                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true,\"started\":true}");
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"sync_failed\"}");
+                }
+            } else if (path == "/api/create-server" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    fs::path srvDir = fs::exists(exeDir / "../FourM-Server/FourMServer.exe")
+                        ? fs::weakly_canonical(exeDir / "../FourM-Server")
+                        : exeDir;
+                    fs::path srvExe = srvDir / "FourMServer.exe";
+                    fs::path cfgOut = srvDir / "server.cfg";
+
+                    std::ofstream out(cfgOut);
+                    out << "sv_hostname \"" << j.value("hostname", "My FourM Server") << "\"\n"
+                        << "sv_gamemode \"" << j.value("gamemode", "Freeroam") << "\"\n"
+                        << "sv_tags \"" << j.value("tags", "gta4,freeroam,fourm") << "\"\n"
+                        << "sv_port " << j.value("port", 30120) << "\n"
+                        << "sv_maxclients " << j.value("maxclients", 32) << "\n"
+                        << "sv_logLevel \"info\"\n"
+                        << "sv_time " << j.value("hour", 12) << " 0\n"
+                        << "sv_weather " << j.value("weather", 0) << "\n";
+                    std::string pass = j.value("password", "");
+                    if (!pass.empty()) out << "sv_password \"" << pass << "\"\n";
+                    out << "\n";
+                    if (j.contains("resources") && j["resources"].is_array()) {
+                        for (const auto& rName : j["resources"]) {
+                            out << "ensure " << rName.get<std::string>() << "\n";
+                        }
+                    } else {
+                        out << "ensure chat\nensure freeroam\nensure admin\nensure custom-vehicles\n";
+                    }
+                    out.close();
+
+                    bool started = false;
+                    if (j.value("startNow", true) && fs::exists(srvExe)) {
+                        ShellExecuteA(nullptr, "open", srvExe.string().c_str(), "server.cfg", srvDir.string().c_str(), SW_SHOWNORMAL);
+                        started = true;
+                    }
+                    rt.AppendLog("Generated server.cfg in " + srvDir.string());
+                    nlohmann::json res = {{"ok", true}, {"configPath", cfgOut.string()}, {"started", started}};
+                    SendHttpResponse(c, "200 OK", "application/json", res.dump());
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"create_server_failed\"}");
+                }
+            } else if (path == "/api/start-server" && method == "POST") {
+                fs::path srvExe = exeDir / "FourMServer.exe";
+                if (fs::exists(srvExe)) {
+                    ShellExecuteA(nullptr, "open", srvExe.string().c_str(), nullptr, exeDir.string().c_str(), SW_SHOWNORMAL);
+                    rt.AppendLog("Started local FourMServer.exe");
+                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                } else {
+                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":false,\"error\":\"FourMServer.exe not found beside launcher\"}");
+                }
+            } else if (path == "/api/exit" && method == "POST") {
+                SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                closesocket(c);
+                if (rt.hGtaProcess && WaitForSingleObject(rt.hGtaProcess, 0) == WAIT_TIMEOUT) {
+                    HWND gWnd = FindGtaWindowByPid(rt.gtaPid.load());
+                    if (gWnd) PostMessageW(gWnd, WM_CLOSE, 0, 0);
+                    if (WaitForSingleObject(rt.hGtaProcess, 1000) == WAIT_TIMEOUT) {
+                        TerminateProcess(rt.hGtaProcess, 0);
+                    }
+                }
+                rt.running.store(false);
+                break;
+            } else {
+                // Static UI files
+                std::string rel = (path == "/" || path.empty()) ? "index.html" : path.substr(1);
+                if (rel.find("..") != std::string::npos) {
+                    SendHttpResponse(c, "403 Forbidden", "text/plain", "Forbidden");
+                } else {
+                    fs::path file = uiDir / rel;
+                    std::ifstream sf(file, std::ios::binary);
+                    if (!sf.is_open()) {
+                        SendHttpResponse(c, "404 Not Found", "text/plain", "Not Found");
+                    } else {
+                        std::ostringstream ss;
+                        ss << sf.rdbuf();
+                        SendHttpResponse(c, "200 OK", MimeTypeForExt(file.extension().string()), ss.str());
+                    }
+                }
+            }
+        }
+        closesocket(c);
+    }
+
+    rt.running.store(false);
+    closesocket(listenSock);
+    if (watchThread.joinable()) watchThread.join();
+    if (syncThread.joinable()) syncThread.join();
+    if (rt.hConnectEvent) CloseHandle(rt.hConnectEvent);
+    if (rt.hGtaProcess) CloseHandle(rt.hGtaProcess);
+    CoUninitialize();
+    fourm::UdpSocket::ShutdownPlatform();
+    return 0;
+}

@@ -1,0 +1,101 @@
+#pragma once
+
+#include "fourm_client/nui_host.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct lua_State;
+
+namespace fourm::client {
+
+class GTAIVAdapter;
+
+struct ClientLuaThread {
+    int ref = -1;
+    lua_State* co = nullptr;
+    uint64_t wakeAtMs = 0;
+    std::string ownerResource;
+    std::string profileName;
+};
+
+class ClientLuaRuntime {
+public:
+    using SendServerEventFn = std::function<void(const std::string& eventName, const std::string& jsonArgs)>;
+
+    explicit ClientLuaRuntime(GTAIVAdapter& adapter);
+    ~ClientLuaRuntime();
+
+    bool Init(const std::string& nativesLuaPath);
+    void Shutdown();
+    bool RunFile(const std::string& path);
+    bool RunString(const std::string& code, const std::string& chunkName = "inline");
+    void Tick(uint64_t nowMs);
+    void DispatchNetEvent(const std::string& eventName, const std::string& jsonArgs, const std::string& resourceFilter = "");
+    void SetSendServerEventCallback(SendServerEventFn cb) { sendServerEvent_ = std::move(cb); }
+
+    void SetLocalPlayerInfo(uint16_t id, const std::string& name);
+    bool EnsureNuiInitialized();
+    void ShowLauncherUi(const std::string& url);
+    void HideLauncherUi();
+    bool LoadDownloadedResources(const std::string& cacheDir);
+    void SyncNuiBounds();
+
+    GTAIVAdapter& Adapter() { return adapter_; }
+    NuiHost& Nui() { return nui_; }
+    uint16_t LocalPlayerId() const { return localPlayerId_; }
+    const std::string& LocalPlayerName() const { return localPlayerName_; }
+    const std::string& CurrentResource() const { return currentResource_; }
+    void SetCurrentResource(const std::string& res) { currentResource_ = res; }
+
+    void AddThread(lua_State* co, int ref);
+    void AddEventHandler(const std::string& name, int ref);
+    void QueueNuiCallback(const std::string& resource, const std::string& name, const std::string& body, uint32_t request = 0);
+    void AddNuiCallback(const std::string& cbName, int ref);
+    void AddCommand(const std::string& cmdName, int ref);
+    bool ExecuteClientCommand(const std::string& cmdLine);
+    void SendToServer(const std::string& name, const std::string& jsonArgs);
+    void SetNuiFocusFromResource(const std::string& resName, bool hasFocus, bool hasCursor);
+    bool IsHudResource(const std::string& resName) const;
+    bool CanSendNuiMessage(const std::string& resName) const;
+
+private:
+    struct PendingNuiCb {
+        std::string resName;
+        std::string cbName;
+        std::string bodyJson;
+        uint32_t request = 0;
+    };
+
+    GTAIVAdapter& adapter_;
+    NuiHost nui_;
+    lua_State* L_ = nullptr;
+    std::vector<ClientLuaThread> threads_;
+    std::vector<ClientLuaThread> pendingThreads_;
+    bool insideTick_ = false;
+    uint64_t nextThreadWake_=0, profileSince_=0;
+    struct LuaCost { uint64_t calls=0, micros=0, worst=0; };
+    std::unordered_map<std::string,LuaCost> luaCosts_;
+    uint64_t lastTickMs_ = 0;
+    struct EventHandler { int ref; std::string owner; };
+    std::unordered_map<std::string, std::vector<EventHandler>> eventHandlers_;
+    std::unordered_map<std::string, int> nuiCallbacks_;
+    std::unordered_map<std::string, int> commands_;
+    std::mutex nuiCbMutex_;
+    std::vector<PendingNuiCb> pendingNuiCbs_;
+    SendServerEventFn sendServerEvent_;
+    uint16_t localPlayerId_ = 0;
+    std::string localPlayerName_ = "Player";
+    std::string currentResource_ = "fourm";
+    std::string focusedResource_;
+    bool focusedHasKeyboard_ = false;
+    bool focusedHasCursor_ = false;
+    bool resourcesLoaded_ = false;
+    bool nuiInitialized_ = false;
+};
+
+} // namespace fourm::client

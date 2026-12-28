@@ -1,0 +1,157 @@
+-- Trusted server scripts register entities. Clients report only the pose of
+-- a leased AI. Keep a small pool because this resource uses reliable events.
+local entities, ready, nextId, count, tick = {}, {}, 0, 0, 0
+FourMWorld = {}
+local function valid(n) return type(n)=='number' and math.abs(n)<20000 end
+function FourMWorld.create(kind, model, x,y,z,h, driver)
+    assert(kind=='ped' or kind=='traffic' or kind=='prop')
+    assert(valid(x) and valid(y) and valid(z) and valid(h))
+    assert(math.tointeger(model) and (kind~='traffic' or math.tointeger(driver)))
+    if count>=24 then return nil end
+    nextId, count = nextId+1, count+1
+    entities[nextId]={kind=kind,model=model,driver=driver or 0,x=x,y=y,z=z,h=h,
+        speed=0,owner=0,epoch=0,seen={},revision=1,last=tick}
+    return nextId
+end
+function FourMWorld.remove(id)
+    local e=entities[id]
+    if not e then return end
+    for p in pairs(e.seen) do TriggerClientEvent('world:out',p,id) end
+    entities[id],count=nil,count-1
+end
+function FourMWorld.move(id,x,y,z,h)
+    local e=assert(entities[id])
+    assert(valid(x) and valid(y) and valid(z) and valid(h))
+    e.x,e.y,e.z,e.h,e.speed=x,y,z,h,0
+    e.revision,e.epoch,e.last=e.revision+1,e.epoch+1,tick
+end
+RegisterNetEvent('world:ready')
+AddEventHandler('world:ready',function()
+    ready[source]=true
+    TriggerClientEvent('world:subscribed',source)
+end)
+AddEventHandler('playerDropped',function()
+    ready[source]=nil
+    for _,e in pairs(entities) do e.seen[source]=nil end
+end)
+RegisterNetEvent('world:pose')
+AddEventHandler('world:pose',function(id,epoch,x,y,z,h,speed,ragdoll)
+    local e=entities[id]
+    if not e or e.owner~=source or source==0 or e.epoch~=epoch or e.last==tick then return end
+    local limit=e.kind=='ped' and 9 or 55
+    if not (valid(x) and valid(y) and valid(z) and valid(h) and valid(speed)) or speed<0 or speed>limit then return end
+    local reach=2+limit*.125*(tick-e.last)
+    if (x-e.x)^2+(y-e.y)^2+(z-e.z)^2>reach^2 then return end
+    e.last=tick
+    ragdoll=e.kind=='ped' and ragdoll==true
+    if e.x~=x or e.y~=y or e.z~=z or e.h~=h or e.speed~=speed or (e.ragdoll or false)~=ragdoll then
+        e.ragdoll=ragdoll
+        e.x,e.y,e.z,e.h,e.speed=x,y,z,h,speed
+        e.revision=e.revision+1
+    end
+end)
+-- Bound ambient traffic to two pedestrians and one car per populated area.
+-- Never replace explicitly registered mission entities.
+local ticket,probes=0,{}
+RegisterNetEvent('world:node')
+AddEventHandler('world:node',function(serial,x,y,z,h)
+    local q=probes[source]
+    if not q or q.serial~=serial or tick>q.deadline or not ready[source] then return end
+    probes[source]=nil
+    if not(valid(x) and valid(y) and valid(z) and valid(h)) then return end
+    if (x-q.x)^2+(y-q.y)^2+(z-q.z)^2>24^2 then return end
+    for p in pairs(ready) do
+        local a,b,c=GetPlayerPosition(p)
+        if a and (a-x)^2+(b-y)^2+(c-z)^2<20^2 then return end
+    end
+    for _,e in pairs(entities) do
+        if (x-e.x)^2+(y-e.y)^2+(z-e.z)^2<10^2 then return end
+    end
+    local car=q.kind=='traffic'
+    local id=FourMWorld.create(q.kind,car and 0x4B5C5320 or 0x5B404032,x,y,z,h,car and 0xDA0E92D1 or 0)
+    if id then entities[id].ambient=tick end
+end)
+AddEventHandler('playerDropped',function() probes[source]=nil end)
+local lastProbePlayer=0
+local function populate(players)
+    for id,e in pairs(entities) do
+        if e.ambient then
+            if next(e.seen) then e.ambient=tick
+            elseif tick-e.ambient>40 then FourMWorld.remove(id) end
+        end
+    end
+    if count>=24 then return end
+    local candidates={}
+    for p in pairs(players) do candidates[#candidates+1]=p end
+    table.sort(candidates)
+    local start=1
+    for i,p in ipairs(candidates) do
+        if p>lastProbePlayer then start=i break end
+    end
+    for i=0,#candidates-1 do
+        local p=candidates[(start+i-1)%#candidates+1]
+        local pos=players[p]
+        local x,y,z=pos[1],pos[2],pos[3]
+        if x*x+y*y+z*z>1 then
+            local cars,peds=0,0
+            for _,e in pairs(entities) do
+                if e.ambient and (x-e.x)^2+(y-e.y)^2+(z-e.z)^2<110^2 then
+                    if e.kind=='traffic' then cars=cars+1 else peds=peds+1 end
+                end
+            end
+            if cars<1 or peds<4 then
+                ticket=ticket+1
+                local dir=ticket*2.39996323
+                local q={serial=ticket,kind=cars<1 and 'traffic' or 'ped',deadline=tick+7,
+                         x=x+48*math.cos(dir),y=y+48*math.sin(dir),z=z}
+                probes[p]=q
+                lastProbePlayer=p
+                TriggerClientEvent('world:probe',p,ticket,q.kind,q.x,q.y,q.z)
+                return
+            end
+        end
+    end
+end
+local function stream()
+    tick=tick+1
+    local players={}
+    for p in pairs(ready) do
+        local x,y,z=GetPlayerPosition(p)
+        if x then players[p]={x,y,z} end
+    end
+    for id,e in pairs(entities) do
+        local viewers,best,distance={},0,math.huge
+        if e.owner~=0 and tick-e.last>32 then
+            e.skip,e.untilTick=e.owner,tick+20
+        end
+        for p,v in pairs(players) do
+            local d=(v[1]-e.x)^2+(v[2]-e.y)^2+(v[3]-e.z)^2
+            if d<(e.seen[p] and 200 or 165)^2 then
+                viewers[p]=true
+                if e.kind~='prop' and not (e.skip==p and tick<e.untilTick) then
+                    if e.owner==p then d=d*.5 end
+                    if d<distance or (d==distance and p<best) then best,distance=p,d end
+                end
+            end
+        end
+        if best~=e.owner then
+            e.owner,e.epoch,e.last,e.revision=best,e.epoch+1,tick,e.revision+1
+        end
+        for p in pairs(e.seen) do
+            if not viewers[p] then TriggerClientEvent('world:out',p,id) e.seen[p]=nil end
+        end
+        for p in pairs(viewers) do
+            if e.seen[p]~=e.revision then
+                if p~=e.owner or e.sentEpoch~=e.epoch or not e.seen[p] then
+                    TriggerClientEvent('world:in',p,id,e.kind,e.model,e.driver,e.x,e.y,e.z,e.h,
+                        e.speed,e.epoch,p==e.owner,e.ragdoll or false)
+                end
+                e.seen[p]=e.revision
+            end
+        end
+        e.sentEpoch=e.epoch
+    end
+    if tick%8==0 then populate(players) end
+    SetTimeout(125,stream)
+end
+SetTimeout(125,stream)

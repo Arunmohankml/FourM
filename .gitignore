@@ -1,0 +1,30 @@
+# Build & distribution outputs
+builds/
+dist/
+.vs/
+CMakeCache.txt
+CMakeFiles/
+
+# Compiled binaries, debug symbols, and backups
+*.exe
+*.dll
+*.asi
+*.lib
+*.exp
+*.obj
+*.ilk
+*.pdb
+*.idb
+*.bak
+*.old
+
+# Logs & runtime configs
+*.log
+fourm_connect.json
+launcher_config.json
+
+# Node / IDE
+node_modules/
+.vscode/
+*.user
+*.suo
