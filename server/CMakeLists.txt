@@ -6,7 +6,6 @@ add_executable(FourMServer
     src/http_discovery.cpp
     src/resource_manager.cpp
     src/server.cpp
-    fourm_server.rc
 )
 
 target_include_directories(FourMServer PRIVATE
