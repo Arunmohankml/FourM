@@ -150,8 +150,11 @@ static void SafeRenderOverlay(GTAIVAdapter* adapter, IDirect3DDevice9* dev) {
 HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* dev) {
     if (g_adapter && dev) {
         std::lock_guard<std::mutex> lock(g_d3dMutex);
-        if (dev->TestCooperativeLevel() == D3D_OK) {
+        HRESULT coop = dev->TestCooperativeLevel();
+        if (coop == D3D_OK) {
             SafeRenderOverlay(g_adapter, dev);
+        } else if (coop == D3DERR_DEVICELOST || coop == D3DERR_DEVICENOTRESET) {
+            g_adapter->OnDeviceLost();
         }
     }
     return g_origEndScene(dev);

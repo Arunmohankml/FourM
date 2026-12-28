@@ -754,7 +754,11 @@ struct NuiHost::Impl {
             lastFgVisible = true;
             lastW = -1;
             if (controller) controller->put_IsVisible(TRUE);
-            ApplyFocusState(hasFocus.load());
+            if (hasFocus.load() || hasCursor.load()) {
+                ApplyFocusState(hasFocus.load());
+            } else {
+                ShowWindow(overlayHwnd, SW_SHOWNOACTIVATE);
+            }
         } else {
             s_restoredAtMs = 0;
         }
