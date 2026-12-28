@@ -2441,23 +2441,6 @@ void GTAIVAdapter::OnGameTick() {
     if (gameCb) SafeGameCbCall(gameCb);
     if (!s_loggedFirst) {
         s_loggedFirst = true;
-        // Now that the game has finished loading out of STARTING A NEW GAME,
-        // keep 0x018A81AF = 0 so Settings/ESC/Map never pauses NPCs or world simulation.
-        if (g_gtaBase) {
-            DWORD oldProt = 0;
-            auto* pPauseFlag1 = reinterpret_cast<uint8_t*>(g_gtaBase + 0x021342);
-            if (pPauseFlag1[-6] == 0xC6 && pPauseFlag1[-5] == 0x05 && *pPauseFlag1 == 0x01 &&
-                VirtualProtect(pPauseFlag1, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-                *pPauseFlag1 = 0x00;
-                VirtualProtect(pPauseFlag1, 1, oldProt, &oldProt);
-            }
-            auto* pPauseFlag2 = reinterpret_cast<uint8_t*>(g_gtaBase + 0x0213AA);
-            if (pPauseFlag2[-6] == 0xC6 && pPauseFlag2[-5] == 0x05 && *pPauseFlag2 == 0x01 &&
-                VirtualProtect(pPauseFlag2, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-                *pPauseFlag2 = 0x00;
-                VirtualProtect(pPauseFlag2, 1, oldProt, &oldProt);
-            }
-        }
         AdapterLog("[Adapter] First OnGameTick exit");
     }
 }
