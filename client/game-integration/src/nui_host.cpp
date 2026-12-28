@@ -699,6 +699,8 @@ struct NuiHost::Impl {
             SetForegroundWindow(overlayHwnd);
             ::SetFocus(overlayHwnd);
             if (controller) controller->MoveFocus(0);
+        } else if (!keyboard && gameHwnd && GetForegroundWindow() == overlayHwnd) {
+            PostMessageW(gameHwnd, WM_APP + 78, 0, 0);
         }
         SendFocusState();
         GTAIVAdapter::Log("[NUI] Focus=" + std::to_string(keyboard) + " Cursor=" + std::to_string(cursor) +

@@ -2441,6 +2441,9 @@ void GTAIVAdapter::OnGameTick() {
     if (gameCb) SafeGameCbCall(gameCb);
     if (!s_loggedFirst) {
         s_loggedFirst = true;
+        if (auto fnFade = ResolveNative(0x04D72200)) {
+            InvokeNativeVoid(fnFade, uint32_t(0));
+        }
         AdapterLog("[Adapter] First OnGameTick exit");
     }
 }
@@ -2729,13 +2732,10 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     if (nuiMouseActive_ || scriptMenuActive_) ClipCursor(nullptr);
 
     // Automatically push past GTA IV Start Menu into Loading/Game once out of preload standby.
-    static uint64_t s_connectReadyAtMs = 0;
     static uint64_t s_lastEnterPressMs = 0;
     if (g_gameHwnd && !preloadStandby_.load() && !g_rageScriptInitialized) {
         uint64_t tickNow = UdpSocket::NowMs();
-        if (s_connectReadyAtMs == 0) {
-            s_connectReadyAtMs = tickNow;
-        } else if (tickNow - s_connectReadyAtMs >= 150 && tickNow - s_lastEnterPressMs >= 350) {
+        if (s_lastEnterPressMs == 0 || tickNow - s_lastEnterPressMs >= 300) {
             s_lastEnterPressMs = tickNow;
             PostMessageW(g_gameHwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001);
             PostMessageW(g_gameHwnd, WM_KEYUP, VK_RETURN, 0xC01C0001);
@@ -2747,7 +2747,6 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
             }
         }
     } else if (preloadStandby_.load()) {
-        s_connectReadyAtMs = 0;
         s_lastEnterPressMs = 0;
     }
 
@@ -2955,6 +2954,12 @@ std::string GTAIVAdapter::GetRemotePlayerName(uint16_t serverId) const {
 }
 
 bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intptr_t lParam) {
+    if (msg == WM_APP + 78 && g_gameHwnd) {
+        HWND root = GetAncestor(g_gameHwnd, GA_ROOT);
+        if (root) SetForegroundWindow(root);
+        ::SetFocus(g_gameHwnd);
+        return true;
+    }
     // The game and D3D must receive activation messages to release and
     // restore their own input and display resources.
     if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wParam) ||
