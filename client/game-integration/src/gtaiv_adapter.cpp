@@ -2963,6 +2963,21 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
         ::SetFocus(g_gameHwnd);
         return true;
     }
+    // If our own WebView2 NUI overlay took focus, do NOT pass deactivation to GTA IV
+    // (otherwise GTA IV freezes thinking it lost focus until Alt-Tab/Win+D restores it).
+    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wParam) ||
+        (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)) {
+        HWND targetHwnd = (msg == WM_KILLFOCUS) ? reinterpret_cast<HWND>(wParam)
+                        : (msg == WM_ACTIVATE)  ? reinterpret_cast<HWND>(lParam)
+                                                : GetForegroundWindow();
+        if (!targetHwnd) targetHwnd = GetForegroundWindow();
+        DWORD targetPid = 0;
+        if (targetHwnd) GetWindowThreadProcessId(targetHwnd, &targetPid);
+        if (nuiMouseActive_ && targetPid == GetCurrentProcessId()) {
+            ClipCursor(nullptr);
+            return true;
+        }
+    }
     // The game and D3D must receive activation messages to release and
     // restore their own input and display resources.
     if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wParam) ||
