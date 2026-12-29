@@ -766,6 +766,7 @@ bool ResourceManager::ParseManifest(const std::string& manifestPath, ResourceMan
         function client_scripts(s) addList(__manifest.client, s) end
         function file(s) addList(__manifest.files, s) end
         function files(s) addList(__manifest.files, s) end
+        function map(s) addList(__manifest.files, s) end
         function export(s) addList(__manifest.exports, s) end
         function exports(s) addList(__manifest.exports, s) end
         function server_export(s) addList(__manifest.exports, s) end
