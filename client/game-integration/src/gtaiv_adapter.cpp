@@ -2036,7 +2036,11 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 bool capFgInput = g_gameHwnd && (fgCap == g_gameHwnd || (rootCap && fgCap == rootCap)) &&
                                   !IsInputCaptured() && !nuiMouseActive_ && !scriptMenuActive_ && !menuOpen_;
                 if (!localInCarNow && !localDeadNow && !(snap.moveFlags & (PMF_RAGDOLL | PMF_SWIMMING))) {
-                    bool spaceDown = capFgInput && ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
+                    auto controlPressed = ResolveNative(0x0E635761);
+                    auto pressed = [&](uint32_t control) {
+                        return InvokeNativeRet<int>(controlPressed, 0, uint32_t(0), control) != 0;
+                    };
+                    bool spaceDown = capFgInput && (controlPressed ? pressed(2) : (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
                     if (spaceDown && !prevSpaceKey_ && !localInAir &&
                         (nowMs - localGroundedAtMs_ >= 280) && nowMs >= localJumpCooldownUntilMs_) {
                         localJumpPressedUntilMs_ = nowMs + 140;
@@ -2047,7 +2051,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     if (nowMs < localJumpPressedUntilMs_ && !localInAir && !localJumpDescending_) {
                         snap.moveFlags |= PMF_JUMPING;
                     }
-                    bool lmbDown = capFgInput && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+                    // GTA IV pad controls: attack, melee attacks 1-3 and kick.
+                    bool lmbDown = capFgInput && weapon <= 3 && (controlPressed
+                        ? pressed(4) || pressed(59) || pressed(60) || pressed(61) || pressed(62)
+                        : (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
                     if (weapon <= 3 && lmbDown && !prevMeleeLmb_) {
                         localMeleeEdgeUntilMs_ = nowMs + 140;
                     }
@@ -3267,23 +3274,27 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 bool meleeNow = (rp.targetState.moveFlags & PMF_MELEE) != 0;
                 bool meleeEdge = meleeNow && !rp.wasMeleeActive;
                 rp.wasMeleeActive = meleeNow;
-                if (!clip && !ragdoll && !command.airborne && meleeEdge &&
-                    nowMs >= rp.nextMeleeFallbackMs && rp.targetState.weaponHash <= 3) {
+                if (meleeEdge) rp.pendingMeleeUntilMs = nowMs + 320;
+                if (clip || ragdoll || command.airborne || rp.targetState.weaponHash > 3)
+                    rp.pendingMeleeUntilMs = 0;
+                if (nowMs < rp.pendingMeleeUntilMs && nowMs >= rp.nextMeleeFallbackMs) {
                     const char* mGrp = rp.targetState.weaponHash == 3 ? "melee_knife_core" :
                                        rp.targetState.weaponHash > 0 ? "melee_baseball_core" : "melee_player_unarmed";
-                    rp.meleeToggle = !rp.meleeToggle;
-                    const char* mName = rp.targetState.weaponHash == 3
-                                            ? (rp.meleeToggle ? "med_swipe_start_a" : "med_swipe_start_b")
-                                            : (rp.meleeToggle ? "hook_l" : "hook_r");
                     if (!InvokeNativeRet<int>(ResolveNative(0x1D3F681D), 0, mGrp)) {
                         InvokeNativeVoid(ResolveNative(0x65F874DE), mGrp);
                     } else {
+                        rp.pendingMeleeUntilMs = 0;
+                        rp.meleeToggle = !rp.meleeToggle;
+                        const char* mName = rp.targetState.weaponHash == 3
+                                            ? (rp.meleeToggle ? "med_swipe_start_a" : "med_swipe_start_b")
+                                            : (rp.meleeToggle ? "hook_l" : "hook_r");
                         InvokeNativeVoid(ResolveNative(0x75533E74), rp.nativeHandle, mName, mGrp, 8.0f, 0, 0);
                         rp.nextMeleeFallbackMs = nowMs + 320;
                     }
                 }
                 bool meleePlaying = (nowMs < rp.nextMeleeFallbackMs);
-                bool senderIdle = !clip && !meleePlaying && !ragdoll && !isGettingUpNow &&
+                bool jumpStarting = rp.drive.lastJump && nowMs - rp.drive.lastJump < 240;
+                bool senderIdle = !jumpStarting && !clip && !meleePlaying && !ragdoll && !isGettingUpNow &&
                                   !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
                                   MovementPhase(rp.targetState) == Phase::Idle &&
                                   !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING |
@@ -3300,7 +3311,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 float hDiff = std::abs(hDelta);
                 bool turningInPlace = senderIdle && !command.stop && !rp.wasMoving &&
                                       ((rp.wasTurning && hDiff > 6.0f) || hDiff > 10.0f);
-                if (!clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
+                if (!jumpStarting && !isGettingUpNow && !clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
                     !ragdoll && command.move && fnGoStraight) {
                     rp.wasTurning = false;
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
@@ -3311,10 +3322,6 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                     rp.nextIdleClearMs = nowMs + 160;
-                } else if (!clip && !meleePlaying && !pedInAirNow && !pedJumpAnimNow && !turningInPlace && command.stop &&
-                           !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
-                    if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
-                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                 }
                 if (!clip && std::abs(command.playback - rp.playback) > .045f) {
                     InvokeNativeVoid(fnMoveSpeed,rp.nativeHandle,command.playback);

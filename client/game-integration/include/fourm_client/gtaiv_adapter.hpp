@@ -150,6 +150,7 @@ private:
         uint32_t contactClip = 0;
         uint64_t nextClipMs = 0;
         uint64_t nextMeleeFallbackMs = 0;
+        uint64_t pendingMeleeUntilMs = 0;
         uint64_t enteringHoldUntilMs = 0;
         uint64_t exitHoldUntilMs = 0;
         uint64_t nextJumpTryMs = 0;

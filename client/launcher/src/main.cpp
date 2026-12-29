@@ -273,6 +273,10 @@ struct LauncherConfig {
     std::vector<std::string> favorites = {"127.0.0.1:30120"};
     std::vector<std::string> recents;
     std::string discoveryUrl;
+    int lastGtaWidth = 0;
+    int lastGtaHeight = 0;
+    int lastGtaX = -1;
+    int lastGtaY = -1;
 };
 
 struct GtaInstallInfo {
@@ -395,6 +399,10 @@ void LoadConfig(const std::string& path, LauncherConfig& cfg) {
         cfg.nickname = j.value("nickname", cfg.nickname);
         cfg.gtaPath = j.value("gtaPath", cfg.gtaPath);
         cfg.discoveryUrl = j.value("discoveryUrl", cfg.discoveryUrl);
+        cfg.lastGtaWidth = j.value("lastGtaWidth", cfg.lastGtaWidth);
+        cfg.lastGtaHeight = j.value("lastGtaHeight", cfg.lastGtaHeight);
+        cfg.lastGtaX = j.value("lastGtaX", cfg.lastGtaX);
+        cfg.lastGtaY = j.value("lastGtaY", cfg.lastGtaY);
         if (j.contains("favorites") && j["favorites"].is_array()) {
             cfg.favorites = j["favorites"].get<std::vector<std::string>>();
         }
@@ -411,8 +419,63 @@ void SaveConfig(const std::string& path, const LauncherConfig& cfg) {
     j["discoveryUrl"] = cfg.discoveryUrl;
     j["favorites"] = cfg.favorites;
     j["recents"] = cfg.recents;
+    if (cfg.lastGtaWidth > 0 && cfg.lastGtaHeight > 0) {
+        j["lastGtaWidth"] = cfg.lastGtaWidth;
+        j["lastGtaHeight"] = cfg.lastGtaHeight;
+        j["lastGtaX"] = cfg.lastGtaX;
+        j["lastGtaY"] = cfg.lastGtaY;
+    }
     std::ofstream f(path);
     if (f.is_open()) f << j.dump(2);
+}
+
+void EnableLauncherDpiAwareness() {
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+        if (auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+            if (fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) return;
+        }
+    }
+    SetProcessDPIAware();
+}
+
+void ResolveConfiguredGtaSize(const std::string& gtaPath, const LauncherConfig& cfg,
+                              int& outW, int& outH, int& outX, int& outY) {
+    int screenW = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
+    int screenH = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
+    outW = screenW;
+    outH = screenH;
+    outX = -1;
+    outY = -1;
+
+    int cmdW = 0, cmdH = 0;
+    if (!gtaPath.empty()) {
+        std::ifstream cf((fs::path(gtaPath) / "commandline.txt").string());
+        std::string tok;
+        while (cf >> tok) {
+            std::string lower = tok;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+            if (lower == "-width") {
+                int v = 0;
+                if (cf >> v && v >= 320 && v <= 7680) cmdW = v;
+            } else if (lower == "-height") {
+                int v = 0;
+                if (cf >> v && v >= 240 && v <= 4320) cmdH = v;
+            }
+        }
+    }
+    if (cmdW > 0 && cmdH > 0) {
+        outW = (std::min)(cmdW, screenW);
+        outH = (std::min)(cmdH, screenH);
+        return;
+    }
+    if (cfg.lastGtaWidth >= 320 && cfg.lastGtaHeight >= 240) {
+        outW = (std::min)(cfg.lastGtaWidth, screenW);
+        outH = (std::min)(cfg.lastGtaHeight, screenH);
+        outX = cfg.lastGtaX;
+        outY = cfg.lastGtaY;
+    }
 }
 
 bool HttpGetRaw(const std::string& host, uint16_t port, const std::string& reqPath, std::string& outBody, uint64_t* outPingMs = nullptr) {
@@ -1047,9 +1110,7 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 Gdiplus::Graphics gr(mem);
                 gr.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
                 gr.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                int targetW = (w * 42) / 100;
-                if (targetW < 220) targetW = 220;
-                if (targetW > 400) targetW = 400;
+                int targetW = std::clamp((w * 28) / 100, 190, 420);
                 int targetH = static_cast<int>(
                     static_cast<double>(targetW) * ctx->logo->GetHeight() / ctx->logo->GetWidth());
                 int x = (w - targetW) / 2;
@@ -1105,6 +1166,7 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 } // namespace
 
 int main(int argc, char** argv) {
+    EnableLauncherDpiAwareness();
     fourm::UdpSocket::InitPlatform();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -1189,12 +1251,14 @@ int main(int argc, char** argv) {
     } syncState;
     std::thread syncThread;
 
-    // FiveM/CitizenIV mode: show an immediate matte-black FM splash until GTA IV + WebView2 UI take over.
+    // FiveM/CitizenIV mode: show an immediate matte-black FM splash sized to GTA IV's settings until GTA IV + WebView2 UI take over.
     std::thread splashThread;
     {
         auto gtaPre = AutoDetectGtaIV(rt.cfg.gtaPath);
         if (gtaPre.found && gtaPre.compatible) {
-            splashThread = std::thread([&rt]() {
+            int splashW = 0, splashH = 0, splashX = -1, splashY = -1;
+            ResolveConfiguredGtaSize(gtaPre.path, rt.cfg, splashW, splashH, splashX, splashY);
+            splashThread = std::thread([&rt, splashW, splashH, splashX, splashY]() {
                 Gdiplus::GdiplusStartupInput gsi;
                 ULONG_PTR gpToken = 0;
                 if (Gdiplus::GdiplusStartup(&gpToken, &gsi, nullptr) != Gdiplus::Ok) return;
@@ -1216,14 +1280,19 @@ int main(int argc, char** argv) {
                 wc.lpszClassName = L"FourMLauncherSplashClass";
                 RegisterClassExW(&wc);
 
+                int screenW = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
+                int screenH = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
                 RECT workArea{};
                 SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
                 int sw = workArea.right - workArea.left;
                 int sh = workArea.bottom - workArea.top;
-                int ww = std::clamp((sw * 46) / 100, 640, 860);
-                int wh = (ww * 9) / 16;
-                int wx = workArea.left + (sw - ww) / 2;
-                int wy = workArea.top + (sh - wh) / 2;
+                int ww = std::clamp(splashW, 320, screenW);
+                int wh = std::clamp(splashH, 240, screenH);
+                const bool fullMonitor = (ww >= screenW && wh >= screenH);
+                int wx = fullMonitor ? 0
+                       : (splashX >= 0 && splashX + ww <= screenW + 16 ? splashX : workArea.left + (sw - ww) / 2);
+                int wy = fullMonitor ? 0
+                       : (splashY >= 0 && splashY + wh <= screenH + 16 ? splashY : workArea.top + (sh - wh) / 2);
 
                 HWND splashHwnd = CreateWindowExW(
                     WS_EX_APPWINDOW,
@@ -1232,13 +1301,15 @@ int main(int argc, char** argv) {
                     wx, wy, ww, wh,
                     nullptr, nullptr, hInst, &sctx);
                 if (splashHwnd) {
-                    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
-                        using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-                        if (auto fn = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
-                            int corner = 2; // DWMWCP_ROUND
-                            fn(splashHwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+                    if (!fullMonitor) {
+                        if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+                            using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+                            if (auto fn = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
+                                int corner = 2; // DWMWCP_ROUND
+                                fn(splashHwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+                            }
+                            FreeLibrary(dwm);
                         }
-                        FreeLibrary(dwm);
                     }
                     SetTimer(splashHwnd, 1, 80, nullptr);
                     MSG msg{};
@@ -1297,11 +1368,36 @@ int main(int argc, char** argv) {
     }
 
     std::thread watchThread([&]() {
+        uint64_t nextGeoSyncMs = 0;
         while (rt.running.load()) {
             if (rt.hGtaProcess && WaitForSingleObject(rt.hGtaProcess, 350) == WAIT_OBJECT_0) {
                 rt.running.store(false);
                 closesocket(listenSock);
                 break;
+            }
+            uint64_t nowMs = GetTickCount64();
+            DWORD pid = rt.gtaPid.load();
+            if (pid != 0 && nowMs >= nextGeoSyncMs) {
+                nextGeoSyncMs = nowMs + 1200;
+                HWND gWnd = FindGtaWindowByPid(pid);
+                if (gWnd && IsWindowVisible(gWnd) && !IsIconic(gWnd)) {
+                    RECT wrc{};
+                    if (GetWindowRect(gWnd, &wrc)) {
+                        int gw = wrc.right - wrc.left;
+                        int gh = wrc.bottom - wrc.top;
+                        if (gw >= 320 && gh >= 240) {
+                            std::lock_guard<std::mutex> lk(rt.stateMutex);
+                            if (rt.cfg.lastGtaWidth != gw || rt.cfg.lastGtaHeight != gh ||
+                                rt.cfg.lastGtaX != wrc.left || rt.cfg.lastGtaY != wrc.top) {
+                                rt.cfg.lastGtaWidth = gw;
+                                rt.cfg.lastGtaHeight = gh;
+                                rt.cfg.lastGtaX = static_cast<int>(wrc.left);
+                                rt.cfg.lastGtaY = static_cast<int>(wrc.top);
+                                SaveConfig(rt.cfgPath, rt.cfg);
+                            }
+                        }
+                    }
+                }
             }
             Sleep(350);
         }
