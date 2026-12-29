@@ -228,9 +228,54 @@ iframe {
 #fourm-cursor {
     display: none !important;
 }
+#fourm-splash {
+    position: fixed;
+    inset: 0;
+    background: #121316;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 24px;
+    z-index: 500;
+    opacity: 1;
+    transition: opacity 0.28s ease;
+    pointer-events: none;
+}
+#fourm-splash img {
+    width: clamp(190px, 28vw, 420px);
+    height: auto;
+    object-fit: contain;
+    filter: drop-shadow(0 12px 34px rgba(249, 115, 22, 0.22));
+    user-select: none;
+}
+#fourm-splash .splash-track {
+    width: clamp(140px, 16vw, 220px);
+    height: 3px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    position: relative;
+}
+#fourm-splash .splash-bar {
+    position: absolute;
+    inset: 0;
+    width: 42%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #ea580c, #f97316, #fb923c);
+    animation: fourmSplashSlide 1.15s ease-in-out infinite;
+}
+@keyframes fourmSplashSlide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(250%); }
+}
 </style>
 </head>
 <body>
+<div id="fourm-splash">
+  <img src="/__fourm_logo.png" alt="FOURM">
+  <div class="splash-track"><div class="splash-bar"></div></div>
+</div>
 <svg id="fourm-cursor" viewBox="0 0 24 24" fill="none">
   <path d="M4 2L20 12L12.5 14L9 21L4 2Z" fill="#ffffff" stroke="#0b0e14" stroke-width="1.8" stroke-linejoin="round"/>
 </svg>
@@ -282,7 +327,34 @@ window.__fourmSetFocus = function(owner, focused, keyboard, cursor) {
         if (moveKeyboard) window.__fourmFocusFrame(next);
     }
 };
+window.__fourmHideSplashSoon = function(immediate) {
+    var sp = document.getElementById('fourm-splash');
+    if (!sp) return;
+    if (window.__fourmSplashTimer) {
+        clearTimeout(window.__fourmSplashTimer);
+        window.__fourmSplashTimer = null;
+    }
+    if (immediate) {
+        sp.style.opacity = '0';
+        sp.style.display = 'none';
+        return;
+    }
+    window.__fourmSplashTimer = setTimeout(function() {
+        sp.style.opacity = '0';
+        setTimeout(function() {
+            if (sp.style.opacity === '0') sp.style.display = 'none';
+        }, 300);
+    }, 120);
+};
 window.__fourmAddFrame = function(resName, url) {
+    if (resName === '__fourm_launcher') {
+        var sp = document.getElementById('fourm-splash');
+        if (sp) {
+            if (window.__fourmSplashTimer) { clearTimeout(window.__fourmSplashTimer); window.__fourmSplashTimer = null; }
+            sp.style.display = 'flex';
+            sp.style.opacity = '1';
+        }
+    }
     if (window.__fourmFrames[resName]) {
         window.__fourmFrameLoaded[resName] = false;
         window.__fourmFrames[resName].src = url;
@@ -302,6 +374,7 @@ window.__fourmAddFrame = function(resName, url) {
             window.__fourmFrameQueues[resName] = [];
         }
         if (resName === window.__fourmFocusOwner) window.__fourmFocusFrame(resName);
+        if (resName === '__fourm_launcher') window.__fourmHideSplashSoon(false);
         try {
             if (window.chrome && window.chrome.webview) {
                 window.chrome.webview.postMessage(JSON.stringify({ __fourm_frame_loaded: resName, url: url }));
@@ -312,6 +385,7 @@ window.__fourmAddFrame = function(resName, url) {
     document.body.appendChild(f);
 };
 window.__fourmRemoveFrame = function(resName) {
+    if (resName === '__fourm_launcher') window.__fourmHideSplashSoon(true);
     var f = window.__fourmFrames[resName];
     if (f) {
         if (f.parentNode) f.parentNode.removeChild(f);
@@ -475,6 +549,7 @@ struct NuiHost::Impl {
     HWND gameHwnd = nullptr;
     HWND overlayHwnd = nullptr;
     CallbackHandler onCallback;
+    FrameLoadedHandler onFrameLoaded;
     std::thread uiThread;
     std::thread httpThread;
     SOCKET httpSock = INVALID_SOCKET;
@@ -551,6 +626,15 @@ struct NuiHost::Impl {
                     if (path == "/host.html" || path == "/") {
                         mime = "text/html; charset=utf-8";
                         respBody = kNuiHostHtml;
+                    } else if (path == "/__fourm_logo.png") {
+                        std::vector<uint8_t> logoBytes;
+                        if (GTAIVAdapter::GetEmbeddedLogoPng(logoBytes) && !logoBytes.empty()) {
+                            mime = "image/png";
+                            respBody.assign(reinterpret_cast<const char*>(logoBytes.data()), logoBytes.size());
+                        } else {
+                            status = "404 Not Found";
+                            respBody = "Not Found";
+                        }
                     } else if (path == "/game/ui/jquery.js") {
                         std::string rootDir;
                         {
@@ -966,10 +1050,11 @@ void NuiHost::SetCacheDir(const std::string& cacheDir) {
     impl_->cacheDir = cacheDir;
 }
 
-bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback) {
+bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback, FrameLoadedHandler onFrameLoaded) {
     if (impl_->running.load()) return true;
     impl_->gameHwnd = gameHwnd;
     impl_->onCallback = std::move(onCallback);
+    impl_->onFrameLoaded = std::move(onFrameLoaded);
     impl_->running.store(true);
     impl_->StartHttpAssetServer();
 
@@ -990,10 +1075,14 @@ bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback) {
             return;
         }
 
+        HMODULE iconMod = GetModuleHandleW(L"FourMClient.dll");
+        if (!iconMod) iconMod = GetModuleHandleW(nullptr);
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = NuiOverlayWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hIcon = static_cast<HICON>(LoadImageW(iconMod, MAKEINTRESOURCEW(1), IMAGE_ICON, 48, 48, LR_SHARED));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(iconMod, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_SHARED));
         wc.lpszClassName = L"FourMNuiOverlayClass";
         RegisterClassExW(&wc);
 
@@ -1083,6 +1172,7 @@ bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback) {
                                 } else if (j.is_object() && j.contains("__fourm_frame_loaded")) {
                                     std::string fl = j.value("__fourm_frame_loaded", "");
                                     GTAIVAdapter::Log("[NUI] Frame loaded: " + fl);
+                                    if (impl_->onFrameLoaded) impl_->onFrameLoaded(fl);
                                 } else if (j.is_object() && j.contains("__fourm_cb") && impl_->onCallback) {
                                     impl_->onCallback(
                                         j.value("res", ""),

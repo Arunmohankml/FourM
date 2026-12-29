@@ -24,7 +24,7 @@ body {
     overflow: hidden;
 }
 body.ingame {
-    background: radial-gradient(circle at top right, rgba(249, 115, 22, 0.14) 0%, rgba(10, 12, 18, 0.86) 55%);
+    background: radial-gradient(circle at top right, rgba(249, 115, 22, 0.10) 0%, #121316 58%);
     backdrop-filter: blur(8px);
 }
 

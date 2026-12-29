@@ -102,6 +102,10 @@ public:
     void EnableNativeFinder(uintptr_t addr) { findNativeAddr_ = addr; }
     void SyncRemoteEntitiesOnGameThread();
     void* GetGameWindowHandle() const;
+    bool PollGameWindow();
+    void SetLauncherFrameLoaded(bool loaded) { launcherFrameLoaded_.store(loaded); }
+    bool IsLauncherFrameLoaded() const { return launcherFrameLoaded_.load(); }
+    static bool GetEmbeddedLogoPng(std::vector<uint8_t>& out);
     uint32_t GetLocalPedHandle() const;
     void ObserveScriptAnimation(uint32_t ped, const char* group, const char* name);
     bool IsRemotePlayerActive(uint16_t serverId) const;
@@ -120,6 +124,7 @@ public:
 
 private:
     std::atomic<bool> preloadStandby_{false};
+    std::atomic<bool> launcherFrameLoaded_{false};
     std::atomic<bool> scriptMenuActive_{false};
     std::atomic<int> menuWheel_{0};
     std::string scriptMenuTitle_;

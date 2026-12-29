@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <d3d9.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -118,7 +120,255 @@ HWND g_gameHwnd = nullptr;
 
 // GDI-backed dynamic D3D9 overlay texture (zero D3DX dependency)
 IDirect3DTexture9* g_hudTex = nullptr;
+IDirect3DTexture9* g_logoTex = nullptr;
+int g_logoTexW = 0;
+int g_logoTexH = 0;
 IDirect3DStateBlock9* g_overlayState = nullptr;
+std::atomic<bool> g_firstEndSceneReached{false};
+std::atomic<HWND> g_brandedHwnd{nullptr};
+std::mutex g_wndAttachMutex;
+
+std::mutex g_logoPxMutex;
+bool g_logoPxLoaded = false;
+int g_logoPxW = 0;
+int g_logoPxH = 0;
+std::vector<uint32_t> g_logoPxArgb;
+std::vector<uint32_t> g_logoPxMatte; // premultiplied onto matte black #121316 for StretchDIBits
+
+HMODULE GetSelfModuleHandle() {
+    static HMODULE s_mod = nullptr;
+    if (!s_mod) {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&GetSelfModuleHandle),
+            &s_mod);
+        if (!s_mod) s_mod = GetModuleHandleW(L"FourMClient.dll");
+        if (!s_mod) s_mod = GetModuleHandleW(nullptr);
+    }
+    return s_mod;
+}
+
+bool LoadEmbeddedLogoRaw(std::vector<uint8_t>& out) {
+    out.clear();
+    HMODULE mod = GetSelfModuleHandle();
+    if (!mod) return false;
+    HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
+    if (!res) return false;
+    DWORD sz = SizeofResource(mod, res);
+    HGLOBAL hg = LoadResource(mod, res);
+    if (!hg || sz == 0) return false;
+    const void* ptr = LockResource(hg);
+    if (!ptr) return false;
+    out.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+    return !out.empty();
+}
+
+bool EnsureDecodedLogoPixels() {
+    std::lock_guard<std::mutex> lk(g_logoPxMutex);
+    if (g_logoPxLoaded) return !g_logoPxArgb.empty();
+    g_logoPxLoaded = true;
+
+    std::vector<uint8_t> png;
+    if (!LoadEmbeddedLogoRaw(png)) return false;
+
+    Gdiplus::GdiplusStartupInput gsi;
+    ULONG_PTR token = 0;
+    if (Gdiplus::GdiplusStartup(&token, &gsi, nullptr) != Gdiplus::Ok) return false;
+
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, png.size());
+    if (hMem) {
+        void* dst = GlobalLock(hMem);
+        if (dst) {
+            std::memcpy(dst, png.data(), png.size());
+            GlobalUnlock(hMem);
+        }
+        IStream* stream = nullptr;
+        if (SUCCEEDED(CreateStreamOnHGlobal(hMem, TRUE, &stream)) && stream) {
+            Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(stream, FALSE);
+            if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+                UINT w = bmp->GetWidth();
+                UINT h = bmp->GetHeight();
+                if (w > 0 && h > 0 && w <= 2048 && h <= 2048) {
+                    Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+                    Gdiplus::BitmapData bd{};
+                    if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+                        g_logoPxW = static_cast<int>(w);
+                        g_logoPxH = static_cast<int>(h);
+                        g_logoPxArgb.resize(static_cast<size_t>(w) * h);
+                        g_logoPxMatte.resize(static_cast<size_t>(w) * h);
+                        for (UINT y = 0; y < h; ++y) {
+                            const auto* srcRow = reinterpret_cast<const uint32_t*>(
+                                static_cast<const uint8_t*>(bd.Scan0) + y * bd.Stride);
+                            for (UINT x = 0; x < w; ++x) {
+                                uint32_t px = srcRow[x];
+                                g_logoPxArgb[static_cast<size_t>(y) * w + x] = px;
+                                uint32_t a = (px >> 24) & 0xFFu;
+                                uint32_t r = (px >> 16) & 0xFFu;
+                                uint32_t g = (px >> 8) & 0xFFu;
+                                uint32_t b = px & 0xFFu;
+                                uint32_t inv = 255u - a;
+                                uint32_t mr = (r * a + 18u * inv) / 255u;
+                                uint32_t mg = (g * a + 19u * inv) / 255u;
+                                uint32_t mb = (b * a + 22u * inv) / 255u;
+                                g_logoPxMatte[static_cast<size_t>(y) * w + x] =
+                                    0xFF000000u | (mr << 16) | (mg << 8) | mb;
+                            }
+                        }
+                        bmp->UnlockBits(&bd);
+                    }
+                }
+            }
+            delete bmp;
+            stream->Release();
+        } else {
+            GlobalFree(hMem);
+        }
+    }
+    Gdiplus::GdiplusShutdown(token);
+    return !g_logoPxArgb.empty();
+}
+
+void PaintMatteSplashToHdc(HDC hdc, const RECT& rc) {
+    if (!hdc) return;
+    int cw = rc.right - rc.left;
+    int ch = rc.bottom - rc.top;
+    if (cw <= 0 || ch <= 0) return;
+
+    HBRUSH matteBrush = CreateSolidBrush(RGB(18, 19, 22));
+    FillRect(hdc, &rc, matteBrush);
+    DeleteObject(matteBrush);
+
+    if (EnsureDecodedLogoPixels() && g_logoPxW > 0 && g_logoPxH > 0) {
+        int targetW = std::clamp(static_cast<int>(cw * 0.28f), 180, 440);
+        if (targetW > cw - 40) targetW = std::max(64, cw - 40);
+        int targetH = static_cast<int>(static_cast<double>(targetW) * g_logoPxH / g_logoPxW);
+        int dx = rc.left + (cw - targetW) / 2;
+        int dy = rc.top + (ch - targetH) / 2;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = g_logoPxW;
+        bmi.bmiHeader.biHeight = -g_logoPxH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        int prevMode = SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, nullptr);
+        StretchDIBits(hdc, dx, dy, targetW, targetH,
+                      0, 0, g_logoPxW, g_logoPxH,
+                      g_logoPxMatte.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        SetStretchBltMode(hdc, prevMode);
+    }
+}
+
+void ApplyFourMWindowBranding(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (g_brandedHwnd.load() == hwnd) return;
+    HMODULE mod = GetSelfModuleHandle();
+    if (!mod) return;
+
+    static HICON s_iconBig = static_cast<HICON>(LoadImageW(mod, MAKEINTRESOURCEW(1), IMAGE_ICON, 48, 48, LR_SHARED));
+    static HICON s_iconSmall = static_cast<HICON>(LoadImageW(mod, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_SHARED));
+
+    auto brandOne = [&](HWND target) {
+        if (!target || !IsWindow(target)) return;
+        if (s_iconSmall) {
+            SendMessageTimeoutW(target, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(s_iconSmall), SMTO_ABORTIFHUNG, 50, nullptr);
+            SetClassLongPtrW(target, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(s_iconSmall));
+        }
+        if (s_iconBig) {
+            SendMessageTimeoutW(target, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(s_iconBig), SMTO_ABORTIFHUNG, 50, nullptr);
+            SetClassLongPtrW(target, GCLP_HICON, reinterpret_cast<LONG_PTR>(s_iconBig));
+        }
+        SetWindowTextW(target, L"FOURM \u2014 GTA IV");
+    };
+
+    brandOne(hwnd);
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root && root != hwnd) brandOne(root);
+    g_brandedHwnd.store(hwnd);
+}
+
+LRESULT CALLBACK Hooked_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+void AttachGameWindowOnce(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    std::lock_guard<std::mutex> lk(g_wndAttachMutex);
+    if (!g_gameHwnd) {
+        g_gameHwnd = hwnd;
+        ApplyFourMWindowBranding(hwnd);
+        if (!g_origWndProc) {
+            WNDPROC prev = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hooked_WndProc)));
+            if (prev && prev != &Hooked_WndProc) {
+                g_origWndProc = prev;
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+    } else if (g_brandedHwnd.load() != g_gameHwnd) {
+        ApplyFourMWindowBranding(g_gameHwnd);
+    }
+}
+
+bool EnsureLogoTexture(IDirect3DDevice9* dev) {
+    if (g_logoTex && g_logoTexW > 0 && g_logoTexH > 0) return true;
+    if (!dev || !EnsureDecodedLogoPixels() || g_logoPxW <= 0 || g_logoPxH <= 0) return false;
+    if (FAILED(dev->CreateTexture(static_cast<UINT>(g_logoPxW), static_cast<UINT>(g_logoPxH),
+                                  1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_logoTex, nullptr)) || !g_logoTex) {
+        if (FAILED(dev->CreateTexture(static_cast<UINT>(g_logoPxW), static_cast<UINT>(g_logoPxH),
+                                      1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_logoTex, nullptr)) || !g_logoTex) {
+            return false;
+        }
+    }
+    D3DLOCKED_RECT lr{};
+    if (SUCCEEDED(g_logoTex->LockRect(0, &lr, nullptr, 0))) {
+        for (int y = 0; y < g_logoPxH; ++y) {
+            std::memcpy(static_cast<uint8_t*>(lr.pBits) + y * lr.Pitch,
+                        g_logoPxArgb.data() + static_cast<size_t>(y) * g_logoPxW,
+                        static_cast<size_t>(g_logoPxW) * 4);
+        }
+        g_logoTex->UnlockRect(0);
+        g_logoTexW = g_logoPxW;
+        g_logoTexH = g_logoPxH;
+        return true;
+    }
+    g_logoTex->Release();
+    g_logoTex = nullptr;
+    return false;
+}
+
+struct EnumCurPidWndCtx {
+    DWORD pid = 0;
+    HWND best = nullptr;
+};
+
+BOOL CALLBACK EnumCurPidWindowProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<EnumCurPidWndCtx*>(lParam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (GetParent(hwnd) != nullptr) return TRUE;
+
+    wchar_t cls[128] = {};
+    GetClassNameW(hwnd, cls, 128);
+    if (_wcsicmp(cls, L"FourMD3D9Dummy") == 0 || _wcsicmp(cls, L"FourMNuiOverlayClass") == 0 ||
+        _wcsicmp(cls, L"IME") == 0 || _wcsicmp(cls, L"MSCTFIME UI") == 0) {
+        return TRUE;
+    }
+    if (_wcsicmp(cls, L"grcWindow") == 0) {
+        ctx->best = hwnd;
+        return FALSE;
+    }
+    if (IsWindowVisible(hwnd)) {
+        RECT rc{};
+        GetWindowRect(hwnd, &rc);
+        if ((rc.right - rc.left) >= 200 && (rc.bottom - rc.top) >= 200 && !ctx->best) {
+            ctx->best = hwnd;
+        }
+    }
+    return TRUE;
+}
 bool g_hudUploaded=false;
 int g_nuiCursorAdjust=0, g_menuCursorAdjust=0;
 HDC g_memDc = nullptr;
@@ -138,6 +388,9 @@ constexpr DWORD HUD_FVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 void ReleaseOverlaySurface() {
     g_hudUploaded=false;
     if (g_hudTex) { g_hudTex->Release(); g_hudTex = nullptr; }
+    if (g_logoTex) { g_logoTex->Release(); g_logoTex = nullptr; }
+    g_logoTexW = 0;
+    g_logoTexH = 0;
     // Deleting the memory DC first deselects its bitmap and font.
     if (g_memDc) { DeleteDC(g_memDc); g_memDc = nullptr; }
     if (g_dib) { DeleteObject(g_dib); g_dib = nullptr; g_dibBits = nullptr; }
@@ -394,6 +647,22 @@ static LRESULT SafeHandleWndMsg(GTAIVAdapter* adapter, HWND hwnd, UINT msg, WPAR
 }
 
 LRESULT CALLBACK Hooked_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (!g_firstEndSceneReached.load()) {
+        if (msg == WM_ERASEBKGND) {
+            return 1;
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (hdc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                PaintMatteSplashToHdc(hdc, rc);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
     if (g_adapter) {
         bool handled = false;
         SafeHandleWndMsg(g_adapter, hwnd, msg, wParam, lParam, handled);
@@ -3374,9 +3643,7 @@ void GTAIVAdapter::SetPreloadStandby(bool standby) {
 }
 
 void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
-    static bool s_loggedFirstFrame = false;
-    if (!s_loggedFirstFrame) {
-        s_loggedFirstFrame = true;
+    if (!g_firstEndSceneReached.exchange(true)) {
         AdapterLog("[Adapter] First EndScene frame reached!");
     }
 
@@ -3386,10 +3653,10 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     if (!g_gameHwnd) {
         D3DDEVICE_CREATION_PARAMETERS cp{};
         if (SUCCEEDED(dev->GetCreationParameters(&cp)) && cp.hFocusWindow) {
-            g_gameHwnd = cp.hFocusWindow;
-            g_origWndProc = reinterpret_cast<WNDPROC>(
-                SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hooked_WndProc)));
+            AttachGameWindowOnce(cp.hFocusWindow);
         }
+    } else if (g_brandedHwnd.load() != g_gameHwnd) {
+        ApplyFourMWindowBranding(g_gameHwnd);
     }
 
     // Direct3D can still call EndScene while the window is being minimized.
@@ -3435,7 +3702,8 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
         { std::lock_guard<std::mutex> lock(uiMutex_); expired = nowMsFast > scriptMenuUpdated_ + 700; }
         if (expired) CloseScriptMenu();
     }
-    if (!scriptMenuActive_.load() && !consoleOpen_.load() && !showPlayerList_.load() &&
+    const bool showStartupSplash = preloadStandby_.load() && !launcherFrameLoaded_.load();
+    if (!showStartupSplash && !scriptMenuActive_.load() && !consoleOpen_.load() && !showPlayerList_.load() &&
         nowMsFast >= notificationUntilMs_.load()) {
         return;
     }
@@ -3444,6 +3712,48 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     if(!g_overlayState && FAILED(dev->CreateStateBlock(D3DSBT_ALL,&g_overlayState))) return;
     auto* sb=g_overlayState;
     if(!sb || FAILED(sb->Capture())) return;
+
+    if (showStartupSplash) {
+        D3DVIEWPORT9 vp{};
+        if (SUCCEEDED(dev->GetViewport(&vp)) && vp.Width > 0 && vp.Height > 0) {
+            D3DRECT fullRect{
+                static_cast<LONG>(vp.X),
+                static_cast<LONG>(vp.Y),
+                static_cast<LONG>(vp.X + vp.Width),
+                static_cast<LONG>(vp.Y + vp.Height)
+            };
+            dev->Clear(1, &fullRect, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 18, 19, 22), 1.0f, 0);
+            if (EnsureLogoTexture(dev)) {
+                float logoW = std::clamp(static_cast<float>(vp.Width) * 0.28f, 180.0f, 440.0f);
+                float logoH = logoW * (static_cast<float>(g_logoTexH) / static_cast<float>(g_logoTexW));
+                float cx = vp.X + vp.Width * 0.5f;
+                float cy = vp.Y + vp.Height * 0.5f;
+                float left = cx - logoW * 0.5f - 0.5f;
+                float top = cy - logoH * 0.5f - 0.5f;
+                float right = left + logoW;
+                float bottom = top + logoH;
+                dev->SetPixelShader(nullptr);
+                dev->SetVertexShader(nullptr);
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+                dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+                dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+                dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+                dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+                dev->SetTexture(0, g_logoTex);
+                dev->SetFVF(HUD_FVF);
+                HudVertex quad[4] = {
+                    {left, top, 0.0f, 1.0f, 0xFFFFFFFF, 0.0f, 0.0f},
+                    {right, top, 0.0f, 1.0f, 0xFFFFFFFF, 1.0f, 0.0f},
+                    {left, bottom, 0.0f, 1.0f, 0xFFFFFFFF, 0.0f, 1.0f},
+                    {right, bottom, 0.0f, 1.0f, 0xFFFFFFFF, 1.0f, 1.0f},
+                };
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(HudVertex));
+                dev->SetTexture(0, nullptr);
+            }
+        }
+        sb->Apply();
+        return;
+    }
 
     if (EnsureOverlaySurface(dev)) {
 
@@ -3599,6 +3909,23 @@ bool GTAIVAdapter::IsNativeMenuOpen() const {
 
 void* GTAIVAdapter::GetGameWindowHandle() const {
     return g_gameHwnd;
+}
+
+bool GTAIVAdapter::GetEmbeddedLogoPng(std::vector<uint8_t>& out) {
+    return LoadEmbeddedLogoRaw(out);
+}
+
+bool GTAIVAdapter::PollGameWindow() {
+    if (!g_gameHwnd) {
+        EnumCurPidWndCtx ctx{GetCurrentProcessId(), nullptr};
+        EnumWindows(EnumCurPidWindowProc, reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.best && IsWindow(ctx.best)) {
+            AttachGameWindowOnce(ctx.best);
+        }
+    } else if (g_brandedHwnd.load() != g_gameHwnd) {
+        ApplyFourMWindowBranding(g_gameHwnd);
+    }
+    return g_gameHwnd != nullptr;
 }
 
 void GTAIVAdapter::ObserveScriptAnimation(uint32_t ped, const char* group, const char* name) {

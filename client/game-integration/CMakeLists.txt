@@ -4,6 +4,7 @@ add_library(FourMClient SHARED
     src/client_network.cpp
     src/client_lua.cpp
     src/nui_host.cpp
+    fourm_client.rc
 )
 
 set_target_properties(FourMClient PROPERTIES OUTPUT_NAME "FourMClient")
@@ -20,6 +21,7 @@ target_link_libraries(FourMClient PRIVATE
     lua54
     d3d9
     dwmapi
+    gdiplus
     version
     ole32
     winmm
@@ -42,4 +44,4 @@ add_executable(FourMClientLuaTest
     ../../tests/client_login.cpp
     src/client_lua.cpp src/nui_host.cpp src/gtaiv_adapter.cpp)
 target_include_directories(FourMClientLuaTest PRIVATE include ../../third_party ../../third_party/minhook/include)
-target_link_libraries(FourMClientLuaTest PRIVATE fourm_shared minhook lua54 d3d9 dwmapi version ole32 winmm)
+target_link_libraries(FourMClientLuaTest PRIVATE fourm_shared minhook lua54 d3d9 dwmapi gdiplus version ole32 winmm)

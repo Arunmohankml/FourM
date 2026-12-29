@@ -1274,14 +1274,22 @@ bool ClientLuaRuntime::EnsureNuiInitialized() {
     if (nuiInitialized_) return true;
     HWND hwnd = static_cast<HWND>(adapter_.GetGameWindowHandle());
     if (!hwnd) return false;
-    nuiInitialized_ = nui_.Init(hwnd, [this](const std::string& resName, const std::string& cbName, const std::string& bodyJson, uint32_t request) {
-        QueueNuiCallback(resName, cbName, bodyJson, request);
-    });
+    nuiInitialized_ = nui_.Init(
+        hwnd,
+        [this](const std::string& resName, const std::string& cbName, const std::string& bodyJson, uint32_t request) {
+            QueueNuiCallback(resName, cbName, bodyJson, request);
+        },
+        [this](const std::string& resName) {
+            if (resName == "__fourm_launcher") {
+                adapter_.SetLauncherFrameLoaded(true);
+            }
+        });
     return nuiInitialized_;
 }
 
 void ClientLuaRuntime::ShowLauncherUi(const std::string& url) {
     if (!EnsureNuiInitialized() || url.empty()) return;
+    adapter_.SetLauncherFrameLoaded(false);
     nui_.LoadResourcePage("__fourm_launcher", url);
     nui_.SetFocus(true, true, "__fourm_launcher");
     adapter_.SetNuiMouseActive(true);
@@ -1290,6 +1298,7 @@ void ClientLuaRuntime::ShowLauncherUi(const std::string& url) {
 
 void ClientLuaRuntime::HideLauncherUi() {
     if (!nuiInitialized_) return;
+    adapter_.SetLauncherFrameLoaded(false);
     nui_.RemoveResourcePage("__fourm_launcher");
     nui_.SetFocus(false, false, "");
     adapter_.SetNuiMouseActive(false);
@@ -1306,12 +1315,7 @@ bool ClientLuaRuntime::LoadDownloadedResources(const std::string& cacheDir) {
 
     nui_.SetCacheDir(cacheDir);
     if (!nuiInitialized_) {
-        HWND hwnd = static_cast<HWND>(adapter_.GetGameWindowHandle());
-        if (hwnd) {
-            nuiInitialized_ = nui_.Init(hwnd, [this](const std::string& resName, const std::string& cbName, const std::string& bodyJson, uint32_t request) {
-                QueueNuiCallback(resName, cbName, bodyJson, request);
-            });
-        }
+        EnsureNuiInitialized();
     }
 
     std::ifstream mf(manifestPath);

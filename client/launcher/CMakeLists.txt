@@ -15,6 +15,7 @@ target_link_libraries(FourMLauncher PRIVATE
     ole32
     user32
     gdi32
+    gdiplus
 )
 
 set_target_properties(FourMLauncher PROPERTIES

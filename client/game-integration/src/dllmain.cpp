@@ -87,15 +87,20 @@ LONG WINAPI FourMUnhandledFilter(PEXCEPTION_POINTERS ep) {
 }
 
 DWORD WINAPI ClientMainThread(LPVOID) {
+    fourm::client::GTAIVAdapter adapter;
     ClientLog("[Client] Thread started, waiting 4000ms for GTAIV init...");
-    Sleep(4000);
+    for (int w = 0; w < 80 && g_running.load(); ++w) {
+        adapter.PollGameWindow();
+        Sleep(50);
+    }
+    if (!g_running.load()) return 0;
 
     ClientLog("[Client] Initializing GTAIVAdapter...");
-    fourm::client::GTAIVAdapter adapter;
     if (!adapter.Initialize()) {
         ClientLog("[Client] GTAIVAdapter::Initialize failed");
         return 1;
     }
+    adapter.PollGameWindow();
     ClientLog("[Client] GTAIVAdapter initialized, version=" + adapter.GetGameVersionString());
 
     fourm::client::ClientNetwork net(adapter);
@@ -163,6 +168,7 @@ DWORD WINAPI ClientMainThread(LPVOID) {
     timeBeginPeriod(1);
     while (g_running.load()) {
         if (!hasConnectedOnce) {
+            adapter.PollGameWindow();
             if (!launcherUiShown && !cfgInit.launcherUiUrl.empty() && adapter.GetGameWindowHandle() != nullptr) {
                 launcherUiShown = net.EnsureLauncherUi(cfgInit.launcherUiUrl);
             }

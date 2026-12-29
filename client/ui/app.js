@@ -227,6 +227,7 @@ async function refreshAll() {
 document.addEventListener('DOMContentLoaded', () => {
     if (window.location.search.includes('ingame=1')) {
         document.body.classList.add('ingame');
+        apiPost('/api/splash-ready', {}).catch(() => {});
     }
     const quitBtn = document.getElementById('btnQuitGame');
     if (quitBtn) {

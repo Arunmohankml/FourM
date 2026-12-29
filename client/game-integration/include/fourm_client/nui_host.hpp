@@ -12,11 +12,12 @@ namespace fourm::client {
 class NuiHost {
 public:
     using CallbackHandler = std::function<void(const std::string& resName, const std::string& cbName, const std::string& bodyJson, uint32_t request)>;
+    using FrameLoadedHandler = std::function<void(const std::string& resName)>;
 
     NuiHost();
     ~NuiHost();
 
-    bool Init(HWND gameHwnd, CallbackHandler onCallback);
+    bool Init(HWND gameHwnd, CallbackHandler onCallback, FrameLoadedHandler onFrameLoaded = nullptr);
     void Shutdown();
 
     void SetCacheDir(const std::string& cacheDir);

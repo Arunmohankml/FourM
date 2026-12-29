@@ -5,6 +5,8 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <objbase.h>
+#include <objidl.h>
+#include <gdiplus.h>
 
 #include "nlohmann/json.hpp"
 #include "fourm/udp_socket.hpp"
@@ -544,6 +546,7 @@ struct LauncherRuntime {
     std::atomic<bool> gtaPreloaded{false};
     std::atomic<bool> gtaEmbedded{false};
     std::atomic<bool> wantEmbed{false};
+    std::atomic<bool> splashDone{false};
     std::atomic<DWORD> gtaPid{0};
     std::string connectTitle;
     HANDLE hGtaProcess = nullptr;
@@ -967,6 +970,138 @@ LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+struct SplashCtx {
+    LauncherRuntime* rt = nullptr;
+    Gdiplus::Bitmap* logo = nullptr;
+    uint64_t startMs = 0;
+    uint64_t gtaVisibleSinceMs = 0;
+};
+
+Gdiplus::Bitmap* LoadSplashLogoBitmap(IStream*& outStream) {
+    outStream = nullptr;
+    HMODULE mod = GetModuleHandleW(nullptr);
+    if (!mod) return nullptr;
+    HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
+    if (!res) return nullptr;
+    DWORD sz = SizeofResource(mod, res);
+    HGLOBAL hg = LoadResource(mod, res);
+    if (!hg || sz == 0) return nullptr;
+    const void* ptr = LockResource(hg);
+    if (!ptr) return nullptr;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sz);
+    if (!hMem) return nullptr;
+    void* dst = GlobalLock(hMem);
+    if (dst) {
+        std::memcpy(dst, ptr, sz);
+        GlobalUnlock(hMem);
+    }
+    if (FAILED(CreateStreamOnHGlobal(hMem, TRUE, &outStream)) || !outStream) {
+        GlobalFree(hMem);
+        return nullptr;
+    }
+    Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(outStream, FALSE);
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) {
+        delete bmp;
+        outStream->Release();
+        outStream = nullptr;
+        return nullptr;
+    }
+    return bmp;
+}
+
+LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<SplashCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (msg == WM_PAINT && ctx) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (hdc) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+            HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+            HBRUSH bg = CreateSolidBrush(RGB(18, 19, 22));
+            FillRect(mem, &rc, bg);
+            DeleteObject(bg);
+
+            HPEN border = CreatePen(PS_SOLID, 1, RGB(40, 44, 54));
+            HGDIOBJ oldPen = SelectObject(mem, border);
+            HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            Rectangle(mem, 0, 0, w, h);
+            SelectObject(mem, oldBrush);
+            SelectObject(mem, oldPen);
+            DeleteObject(border);
+
+            if (ctx->logo && ctx->logo->GetWidth() > 0 && ctx->logo->GetHeight() > 0) {
+                Gdiplus::Graphics gr(mem);
+                gr.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                gr.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                int targetW = (w * 42) / 100;
+                if (targetW < 220) targetW = 220;
+                if (targetW > 400) targetW = 400;
+                int targetH = static_cast<int>(
+                    static_cast<double>(targetW) * ctx->logo->GetHeight() / ctx->logo->GetWidth());
+                int x = (w - targetW) / 2;
+                int y = (h - targetH) / 2 - 14;
+                gr.DrawImage(ctx->logo, x, y, targetW, targetH);
+            }
+
+            HFONT fnt = CreateFontW(15, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HGDIOBJ oldFnt = SelectObject(mem, fnt);
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, RGB(156, 163, 175));
+            RECT trc{0, h - 54, w, h - 22};
+            DrawTextW(mem, L"Starting FOURM\u2026", -1, &trc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, oldFnt);
+            DeleteObject(fnt);
+
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == 1 && ctx && ctx->rt) {
+        uint64_t now = GetTickCount64();
+        bool close = !ctx->rt->running.load() || ctx->rt->splashDone.load() || (now - ctx->startMs >= 14000);
+        if (!close) {
+            DWORD pid = ctx->rt->gtaPid.load();
+            if (pid != 0) {
+                HWND gWnd = FindGtaWindowByPid(pid);
+                if (gWnd && IsWindowVisible(gWnd)) {
+                    if (ctx->gtaVisibleSinceMs == 0) ctx->gtaVisibleSinceMs = now;
+                    else if (now - ctx->gtaVisibleSinceMs >= 650) close = true;
+                }
+            }
+        }
+        if (close) {
+            KillTimer(hwnd, 1);
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1053,6 +1188,71 @@ int main(int argc, char** argv) {
         std::string error;
     } syncState;
     std::thread syncThread;
+
+    // FiveM/CitizenIV mode: show an immediate matte-black FM splash until GTA IV + WebView2 UI take over.
+    std::thread splashThread;
+    {
+        auto gtaPre = AutoDetectGtaIV(rt.cfg.gtaPath);
+        if (gtaPre.found && gtaPre.compatible) {
+            splashThread = std::thread([&rt]() {
+                Gdiplus::GdiplusStartupInput gsi;
+                ULONG_PTR gpToken = 0;
+                if (Gdiplus::GdiplusStartup(&gpToken, &gsi, nullptr) != Gdiplus::Ok) return;
+
+                IStream* logoStream = nullptr;
+                SplashCtx sctx{};
+                sctx.rt = &rt;
+                sctx.logo = LoadSplashLogoBitmap(logoStream);
+                sctx.startMs = GetTickCount64();
+
+                HINSTANCE hInst = GetModuleHandleW(nullptr);
+                WNDCLASSEXW wc{};
+                wc.cbSize = sizeof(wc);
+                wc.lpfnWndProc = SplashWndProc;
+                wc.hInstance = hInst;
+                wc.hCursor = LoadCursorA(nullptr, IDC_APPSTARTING);
+                wc.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 48, 48, LR_SHARED));
+                wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_SHARED));
+                wc.lpszClassName = L"FourMLauncherSplashClass";
+                RegisterClassExW(&wc);
+
+                RECT workArea{};
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+                int sw = workArea.right - workArea.left;
+                int sh = workArea.bottom - workArea.top;
+                int ww = std::clamp((sw * 46) / 100, 640, 860);
+                int wh = (ww * 9) / 16;
+                int wx = workArea.left + (sw - ww) / 2;
+                int wy = workArea.top + (sh - wh) / 2;
+
+                HWND splashHwnd = CreateWindowExW(
+                    WS_EX_APPWINDOW,
+                    L"FourMLauncherSplashClass", L"FOURM",
+                    WS_POPUP | WS_VISIBLE,
+                    wx, wy, ww, wh,
+                    nullptr, nullptr, hInst, &sctx);
+                if (splashHwnd) {
+                    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+                        using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+                        if (auto fn = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
+                            int corner = 2; // DWMWCP_ROUND
+                            fn(splashHwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+                        }
+                        FreeLibrary(dwm);
+                    }
+                    SetTimer(splashHwnd, 1, 80, nullptr);
+                    MSG msg{};
+                    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if (sctx.logo) delete sctx.logo;
+                if (logoStream) logoStream->Release();
+                Gdiplus::GdiplusShutdown(gpToken);
+            });
+        }
+    }
 
     // FiveM/CitizenIV mode: launch GTA IV visibly and host the Launcher UI directly inside GTA IV's WebView2 NUI overlay.
     bool launchedGame = false;
@@ -1467,6 +1667,9 @@ int main(int argc, char** argv) {
                 } catch (...) {
                     SendHttpResponse(c, "400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"create_server_failed\"}");
                 }
+            } else if (path == "/api/splash-ready" && method == "POST") {
+                rt.splashDone.store(true);
+                SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
             } else if (path == "/api/start-server" && method == "POST") {
                 fs::path srvExe = exeDir / "FourMServer.exe";
                 if (fs::exists(srvExe)) {
@@ -1510,7 +1713,9 @@ int main(int argc, char** argv) {
     }
 
     rt.running.store(false);
+    rt.splashDone.store(true);
     closesocket(listenSock);
+    if (splashThread.joinable()) splashThread.join();
     if (watchThread.joinable()) watchThread.join();
     if (syncThread.joinable()) syncThread.join();
     if (rt.hConnectEvent) CloseHandle(rt.hConnectEvent);
