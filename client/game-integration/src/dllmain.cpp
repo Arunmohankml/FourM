@@ -4,6 +4,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -159,6 +160,7 @@ DWORD WINAPI ClientMainThread(LPVOID) {
     }
 
     int pollCounter = 0;
+    timeBeginPeriod(1);
     while (g_running.load()) {
         if (!hasConnectedOnce) {
             if (!launcherUiShown && !cfgInit.launcherUiUrl.empty() && adapter.GetGameWindowHandle() != nullptr) {
@@ -185,8 +187,9 @@ DWORD WINAPI ClientMainThread(LPVOID) {
             }
         }
         net.Tick();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
+    timeEndPeriod(1);
 
     if (hConnectEvent) CloseHandle(hConnectEvent);
 

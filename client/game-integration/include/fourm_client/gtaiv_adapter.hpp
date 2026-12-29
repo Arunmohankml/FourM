@@ -4,11 +4,12 @@
 #include "fourm/motion.hpp"
 #include "fourm/clips.hpp"
 #include "fourm/model_requests.hpp"
-#include <functional>
-#include <deque>
-#include <mutex>
 #include <atomic>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace fourm::client {
 
@@ -225,7 +226,51 @@ private:
         uint32_t weaponHash = 0;
     };
 
-    std::mutex mutex_;
+    struct RemoteMeta {
+        uint32_t nativeHandle = 0;
+        std::string name;
+    };
+    struct NetOp {
+        enum class Kind {
+            SpawnRemote, UpdateRemote, RemoveRemote,
+            CreateVeh, UpdateVeh, RemoveVeh,
+            PutInVeh, BindVeh, SetAuthority,
+            RemoteShot, IncomingImpact,
+            SetWeather, SetTime, LocalSpawn
+        } kind{};
+        uint16_t playerId = 0;
+        uint32_t entityId = 0;
+        uint32_t handle = 0;
+        int8_t seat = -1;
+        bool flag = false;
+        int iArg0 = 0, iArg1 = 0;
+        float fArg = 0.0f;
+        uint8_t hitKind = 0;
+        uint32_t uArg = 0;
+        uint64_t stampMs = 0;
+        Vec3 vec0{}, vec1{};
+        std::string str;
+        PlayerStateSnapshot playerState{};
+        VehicleStateSnapshot vehState{};
+    };
+
+    std::mutex netInMutex_;
+    std::vector<NetOp> pendingNetOps_;
+
+    std::mutex outMutex_;
+    PlayerStateSnapshot outLocalState_{};
+    bool outHasLocalState_ = false;
+    VehicleStateSnapshot outLocalVehState_{};
+    bool outHasLocalVehState_ = false;
+    bool outHasVehCreate_ = false;
+    VehicleStateSnapshot outVehCreate_{};
+    uint32_t outVehLocalHandle_ = 0;
+    std::deque<PendingShot> outShots_;
+    std::deque<LocalImpactReport> outImpacts_;
+
+    std::mutex uiMutex_;
+    std::unordered_map<uint16_t, RemoteMeta> remoteMeta_;
+
     uint64_t lastLocalContactMs_ = 0;
     uint64_t lastLocalHpDropMs_ = 0;
     uint64_t lastBulletImpactMs_ = 0;
@@ -241,13 +286,13 @@ private:
     std::vector<OverlayChatLine> chatLines_;
     std::vector<OverlayPlayerEntry> playerList_;
     std::string activeNotification_;
-    uint64_t notificationUntilMs_ = 0;
+    std::atomic<uint64_t> notificationUntilMs_{0};
 
-    bool chatOpen_ = false;
+    std::atomic<bool> chatOpen_{false};
     bool chatSkipNextChar_ = false;
-    bool consoleOpen_ = false;
-    bool menuOpen_ = false;
-    bool showPlayerList_ = false;
+    std::atomic<bool> consoleOpen_{false};
+    std::atomic<bool> menuOpen_{false};
+    std::atomic<bool> showPlayerList_{false};
     std::atomic<bool> nuiMouseActive_{false};
     std::string chatInput_;
     std::string consoleInput_;

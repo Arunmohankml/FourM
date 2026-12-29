@@ -552,7 +552,7 @@ bool ResourceManager::Init() {
     L_ = luaL_newstate();
     if (!L_) return false;
     luaL_openlibs(L_);
-    lua_gc(L_, LUA_GCGEN, 0, 0);
+    lua_gc(L_, LUA_GCINC, 140, 100, 12);
 
     lua_pushlightuserdata(L_, this);
     lua_setfield(L_, LUA_REGISTRYINDEX, "__fourm_rm");

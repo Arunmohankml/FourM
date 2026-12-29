@@ -89,8 +89,10 @@ static bool SafeCallNative(NativeHandlerFn fn, NativeCallContext* ctx, DWORD& ou
 
 static bool s_framePrevKey[256] = {};
 static bool s_frameJustPressed[256] = {};
+static UINT s_dikToVk[256] = {};
+static bool s_dikTableInit = false;
 
-static UINT DikToVk(uint32_t dik) {
+static UINT DikToVkRaw(uint32_t dik) {
     switch (dik) {
         case 200: return VK_UP;
         case 208: return VK_DOWN;
@@ -114,13 +116,24 @@ static UINT DikToVk(uint32_t dik) {
     }
 }
 
+static UINT DikToVk(uint32_t dik) {
+    if (!s_dikTableInit) {
+        for (uint32_t d = 1; d < 256; ++d) s_dikToVk[d] = DikToVkRaw(d);
+        s_dikTableInit = true;
+    }
+    return (dik < 256) ? s_dikToVk[dik] : 0;
+}
+
 static void RefreshFrameKeyEdges(bool allowInput) {
+    if (!s_dikTableInit) DikToVk(1);
+    if (!allowInput) {
+        std::memset(s_frameJustPressed, 0, sizeof(s_frameJustPressed));
+        std::memset(s_framePrevKey, 0, sizeof(s_framePrevKey));
+        return;
+    }
     for (uint32_t dik = 1; dik < 256; ++dik) {
-        bool down = false;
-        if (allowInput) {
-            UINT vk = DikToVk(dik);
-            if (vk != 0) down = ((GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0);
-        }
+        UINT vk = s_dikToVk[dik];
+        bool down = (vk != 0) && ((GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0);
         s_frameJustPressed[dik] = (down && !s_framePrevKey[dik]);
         s_framePrevKey[dik] = down;
     }
@@ -976,7 +989,7 @@ bool ClientLuaRuntime::Init(const std::string& nativesLuaPath) {
     L_ = luaL_newstate();
     if (!L_) return false;
     luaL_openlibs(L_);
-    lua_gc(L_, LUA_GCGEN, 0, 0);
+    lua_gc(L_, LUA_GCINC, 140, 100, 12);
 
     luaL_newmetatable(L_, "FourM.NativeMarker");
     lua_pop(L_, 1);

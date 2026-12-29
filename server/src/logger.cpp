@@ -88,7 +88,7 @@ void Logger::Log(LogLevel level, const std::string& tag, const std::string& msg)
 
     if (g_logFile.is_open()) {
         g_logFile << "[" << ts << "] [" << LabelForLevel(level) << "] [" << tag << "] " << msg << "\n";
-        if (level >= LogLevel::Warn || tag == "Sync") g_logFile.flush();
+        if (level >= LogLevel::Warn) g_logFile.flush();
     }
 }
 

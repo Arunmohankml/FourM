@@ -10,10 +10,12 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -22,32 +24,85 @@ namespace fourm::client {
 
 namespace {
 std::mutex g_logMutex;
+std::condition_variable g_logCv;
+std::vector<std::string> g_logQueue;
+std::atomic<bool> g_logAsyncRunning{false};
+std::thread g_logThread;
 uint64_t g_logStartMs = 0;
 
+void WriteLogLinesDirect(const std::vector<std::string>& batch, bool forceFlush) {
+    if (batch.empty()) return;
+    static std::ofstream s_logFile("fourm_client.log", std::ios::app);
+    if (!s_logFile.is_open()) return;
+    for (const auto& line : batch) {
+        s_logFile << line << '\n';
+    }
+    if (forceFlush) s_logFile.flush();
+}
+
+void StartAsyncLogger() {
+    if (g_logAsyncRunning.exchange(true)) return;
+    g_logThread = std::thread([]() {
+        std::vector<std::string> batch;
+        batch.reserve(32);
+        while (g_logAsyncRunning.load()) {
+            {
+                std::unique_lock<std::mutex> lk(g_logMutex);
+                g_logCv.wait_for(lk, std::chrono::milliseconds(200), [] {
+                    return !g_logAsyncRunning.load() || !g_logQueue.empty();
+                });
+                batch.swap(g_logQueue);
+            }
+            if (!batch.empty()) {
+                WriteLogLinesDirect(batch, true);
+                batch.clear();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_logMutex);
+            batch.swap(g_logQueue);
+        }
+        WriteLogLinesDirect(batch, true);
+    });
+}
+
+void StopAsyncLogger() {
+    if (!g_logAsyncRunning.exchange(false)) return;
+    g_logCv.notify_all();
+    if (g_logThread.joinable()) g_logThread.join();
+}
+
 void AdapterLog(const std::string& msg) {
-    std::lock_guard<std::mutex> lock(g_logMutex);
-    if (g_logStartMs == 0) g_logStartMs = GetTickCount64();
-    uint64_t elapsed = GetTickCount64() - g_logStartMs;
+    uint64_t elapsed = 0;
     DWORD tid = GetCurrentThreadId();
     char prefix[48];
-    std::snprintf(prefix, sizeof(prefix), "[%7llu ms][T%04lu] ",
-                  static_cast<unsigned long long>(elapsed), static_cast<unsigned long>(tid));
-    static std::ofstream s_logFile("fourm_client.log", std::ios::app);
-    static uint32_t s_linesSinceFlush = 0;
-    if (s_logFile.is_open()) {
-        s_logFile << prefix << msg << "\n";
-        ++s_linesSinceFlush;
-        if (s_linesSinceFlush >= 4 || msg.find("[Client]") != std::string::npos ||
-            msg.find("[Net]") != std::string::npos || msg.find("Preload") != std::string::npos ||
-            msg.find("Connect") != std::string::npos || msg.find("[GameSync]") != std::string::npos ||
-            msg.find("exception") != std::string::npos || msg.find("[LuaThread]") != std::string::npos ||
-            msg.find("[CRASH]") != std::string::npos ||
-            msg.find("ERROR") != std::string::npos ||
-            msg.find("WARNING") != std::string::npos) {
-            s_logFile.flush();
-            s_linesSinceFlush = 0;
+    bool urgent = msg.find("[CRASH]") != std::string::npos || msg.find("[FATAL]") != std::string::npos;
+    if (!g_logAsyncRunning.load()) {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        if (g_logStartMs == 0) g_logStartMs = GetTickCount64();
+        elapsed = GetTickCount64() - g_logStartMs;
+        std::snprintf(prefix, sizeof(prefix), "[%7llu ms][T%04lu] ",
+                      static_cast<unsigned long long>(elapsed), static_cast<unsigned long>(tid));
+        static std::ofstream s_earlyLog("fourm_client.log", std::ios::app);
+        if (s_earlyLog.is_open()) {
+            s_earlyLog << prefix << msg << "\n";
+            if (urgent || msg.find("[Client]") != std::string::npos || msg.find("ERROR") != std::string::npos) {
+                s_earlyLog.flush();
+            }
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        if (g_logStartMs == 0) g_logStartMs = GetTickCount64();
+        elapsed = GetTickCount64() - g_logStartMs;
+        std::snprintf(prefix, sizeof(prefix), "[%7llu ms][T%04lu] ",
+                      static_cast<unsigned long long>(elapsed), static_cast<unsigned long>(tid));
+        if (g_logQueue.size() < 2048) {
+            g_logQueue.emplace_back(std::string(prefix) + msg);
         }
     }
+    if (urgent) g_logCv.notify_one();
 }
 GTAIVAdapter* g_adapter = nullptr;
 
@@ -727,12 +782,17 @@ uintptr_t GTAIVAdapter::FindPattern(const uint8_t* pattern, const char* mask) co
 
 NativeHandlerFn GTAIVAdapter::ResolveNative(uint32_t hash) {
     if (!findNativeAddr_) return nullptr;
+    static thread_local std::unordered_map<uint32_t, NativeHandlerFn> tl_cache;
+    if (auto tlIt = tl_cache.find(hash); tlIt != tl_cache.end()) {
+        return tlIt->second;
+    }
     static std::mutex s_cacheMutex;
     static std::unordered_map<uint32_t, NativeHandlerFn> s_cache;
     {
         std::lock_guard<std::mutex> lk(s_cacheMutex);
         auto it = s_cache.find(hash);
         if (it != s_cache.end()) {
+            tl_cache.emplace(hash, it->second);
             return it->second;
         }
     }
@@ -750,6 +810,7 @@ NativeHandlerFn GTAIVAdapter::ResolveNative(uint32_t hash) {
         std::lock_guard<std::mutex> lk(s_cacheMutex);
         s_cache.emplace(hash, fn);
     }
+    tl_cache.emplace(hash, fn);
     if (res == 0) {
         static std::unordered_set<uint32_t> s_missingLogged;
         if (s_missingLogged.insert(hash).second) {
@@ -1117,6 +1178,7 @@ bool GTAIVAdapter::Initialize() {
     coalesceModelRequests_ = !(GetEnvironmentVariableW(L"FOURM_COALESCE_MODEL_REQUESTS",switchValue,2)==1 &&
                                switchValue[0]==L'0');
     if (!InstallHooks()) return false;
+    StartAsyncLogger();
     initialized_ = true;
     PushNotification("FourM Client initialized (" + GetGameVersionString() + ")");
     return true;
@@ -1131,7 +1193,10 @@ void GTAIVAdapter::Shutdown() {
         if(g_overlayState) { g_overlayState->Release(); g_overlayState=nullptr; }
         ReleaseOverlaySurface();
     }
-    if (!initialized_) return;
+    if (!initialized_) {
+        StopAsyncLogger();
+        return;
+    }
     if (g_gameHwnd && g_origWndProc) {
         SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
         g_origWndProc = nullptr;
@@ -1139,6 +1204,7 @@ void GTAIVAdapter::Shutdown() {
     MH_DisableHook(MH_ALL_HOOKS);
     MH_Uninitialize();
     initialized_ = false;
+    StopAsyncLogger();
 }
 
 void GTAIVAdapter::OnDeviceLost() {
@@ -1167,6 +1233,135 @@ bool GTAIVAdapter::RequestAndCheckModel(uint32_t modelHash) {
 
 void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
     if (!findNativeAddr_) return;
+    g_syncPhase = "drainNetOps";
+
+    bool metaDirty = false;
+    {
+        std::vector<NetOp> ops;
+        {
+            std::lock_guard<std::mutex> lk(netInMutex_);
+            ops.swap(pendingNetOps_);
+        }
+        uint64_t opNow = UdpSocket::NowMs();
+        for (auto& op : ops) {
+            switch (op.kind) {
+                case NetOp::Kind::SpawnRemote: {
+                    auto& h = remotePeds_[op.playerId];
+                    h.pendingDelete = false;
+                    h.name = std::move(op.str);
+                    h.targetState = op.playerState;
+                    metaDirty = true;
+                    break;
+                }
+                case NetOp::Kind::UpdateRemote: {
+                    auto it = remotePeds_.find(op.playerId);
+                    if (it != remotePeds_.end()) {
+                        auto& rp = it->second;
+                        rp.targetState = op.playerState;
+                        if (rp.authSetMs != 0) {
+                            if (op.playerState.vehicleId == rp.authVehicleId && op.playerState.seatIndex == rp.authSeatIndex) {
+                                rp.authSetMs = 0;
+                            } else if (opNow - rp.authSetMs < 1500) {
+                                rp.targetState.vehicleId = rp.authVehicleId;
+                                rp.targetState.seatIndex = rp.authSeatIndex;
+                                if (rp.authVehicleId != INVALID_ENTITY_ID) rp.targetState.moveFlags |= PMF_IN_VEHICLE;
+                                else rp.targetState.moveFlags &= ~PMF_IN_VEHICLE;
+                            } else {
+                                rp.authSetMs = 0;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case NetOp::Kind::RemoveRemote: {
+                    std::erase_if(pendingShots_, [&](const auto& s) { return s.shooter == op.playerId; });
+                    auto it = remotePeds_.find(op.playerId);
+                    if (it != remotePeds_.end()) {
+                        it->second.pendingDelete = true;
+                    }
+                    break;
+                }
+                case NetOp::Kind::CreateVeh: {
+                    auto& vh = vehicles_[op.vehState.entityId];
+                    vh.pendingDelete = false;
+                    vh.deleteDelayTicks = 0;
+                    vh.targetState = op.vehState;
+                    break;
+                }
+                case NetOp::Kind::UpdateVeh: {
+                    auto it = vehicles_.find(op.vehState.entityId);
+                    if (it != vehicles_.end()) {
+                        it->second.targetState = op.vehState;
+                    }
+                    break;
+                }
+                case NetOp::Kind::RemoveVeh: {
+                    auto it = vehicles_.find(op.entityId);
+                    if (it != vehicles_.end()) {
+                        it->second.pendingDelete = true;
+                        it->second.deleteDelayTicks = 30;
+                    }
+                    break;
+                }
+                case NetOp::Kind::PutInVeh: {
+                    auto it = remotePeds_.find(op.playerId);
+                    if (it != remotePeds_.end()) {
+                        it->second.targetState.vehicleId = op.entityId;
+                        it->second.targetState.seatIndex = op.seat;
+                        it->second.authVehicleId = op.entityId;
+                        it->second.authSeatIndex = op.seat;
+                        it->second.authSetMs = op.stampMs;
+                    }
+                    break;
+                }
+                case NetOp::Kind::BindVeh: {
+                    NetworkVehHandle vh;
+                    vh.nativeHandle = op.handle;
+                    vh.locallyDriven = true;
+                    vh.colorsApplied = true;
+                    vh.lastColors[0] = op.vehState.colorPrimary;
+                    vh.lastColors[1] = op.vehState.colorSecondary;
+                    vh.lastColors[2] = op.vehState.colorExtra1;
+                    vh.lastColors[3] = op.vehState.colorExtra2;
+                    vh.targetState = op.vehState;
+                    vehicles_[op.vehState.entityId] = vh;
+                    if (op.handle) {
+                        localCarToNetId_[op.handle] = op.vehState.entityId;
+                    }
+                    break;
+                }
+                case NetOp::Kind::SetAuthority: {
+                    auto it = vehicles_.find(op.entityId);
+                    if (it != vehicles_.end()) it->second.localAuthority = op.flag;
+                    break;
+                }
+                case NetOp::Kind::RemoteShot: {
+                    if (pendingShots_.size() < 128) {
+                        pendingShots_.push_back({op.playerId, op.stampMs, op.vec0, op.vec1, op.uArg});
+                    }
+                    break;
+                }
+                case NetOp::Kind::IncomingImpact: {
+                    if (incomingImpacts_.size() < 32) {
+                        incomingImpacts_.push_back({op.playerId, op.hitKind, op.uArg, op.fArg, op.vec0, op.stampMs});
+                    }
+                    break;
+                }
+                case NetOp::Kind::SetWeather:
+                    pendingWeather_ = op.iArg0;
+                    break;
+                case NetOp::Kind::SetTime:
+                    pendingHour_ = op.iArg0;
+                    pendingMinute_ = op.iArg1;
+                    break;
+                case NetOp::Kind::LocalSpawn:
+                    pendingSpawnPos_ = op.vec0;
+                    pendingSpawnHealth_ = op.fArg;
+                    pendingLocalSpawn_ = true;
+                    break;
+            }
+        }
+    }
     g_syncPhase = "enter";
 
     auto fnDoesCharExist = ResolveNative(HASH_DOES_CHAR_EXIST);
@@ -2249,6 +2444,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 InvokeNativeVoid(fnDeleteChar, reinterpret_cast<uint32_t>(&rp.nativeHandle));
             }
             it = remotePeds_.erase(it);
+            metaDirty = true;
             continue;
         }
 
@@ -2261,6 +2457,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             fresh.name=rp.name;
             fresh.targetState=rp.targetState;
             rp=std::move(fresh);
+            metaDirty = true;
         }
 
         if (rp.nativeHandle == 0 && fnCreateChar) {
@@ -2310,6 +2507,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                                " pos=(" + std::to_string(rp.targetState.position.x) + "," +
                                std::to_string(rp.targetState.position.y) + "," +
                                std::to_string(rp.targetState.position.z) + ")");
+                    metaDirty = true;
                 }
             }
         } else if (rp.nativeHandle != 0) {
@@ -2740,6 +2938,44 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         ++it;
     }
 
+    // Publish outbound snapshot buffers & remote metadata with <1us lock hold.
+    {
+        std::lock_guard<std::mutex> olk(outMutex_);
+        if (hasCachedLocalState_) {
+            outLocalState_ = cachedLocalState_;
+            outHasLocalState_ = true;
+        }
+        if (hasCachedLocalVehState_) {
+            outLocalVehState_ = cachedLocalVehState_;
+            outHasLocalVehState_ = true;
+        } else {
+            outHasLocalVehState_ = false;
+        }
+        if (hasPendingVehCreate_) {
+            outVehCreate_ = pendingVehCreate_;
+            outVehLocalHandle_ = pendingVehLocalHandle_;
+            outHasVehCreate_ = true;
+            hasPendingVehCreate_ = false;
+        }
+        while (!localShots_.empty()) {
+            outShots_.push_back(localShots_.front());
+            localShots_.pop_front();
+        }
+        while (!localImpacts_.empty()) {
+            outImpacts_.push_back(localImpacts_.front());
+            localImpacts_.pop_front();
+        }
+    }
+    if (metaDirty) {
+        std::lock_guard<std::mutex> mlk(uiMutex_);
+        remoteMeta_.clear();
+        for (const auto& [pid, rp] : remotePeds_) {
+            if (!rp.pendingDelete) {
+                remoteMeta_[pid] = {rp.nativeHandle, rp.name};
+            }
+        }
+    }
+
     g_syncPhase = "idle";
     static uint64_t s_lastSyncSummaryMs = 0;
     uint64_t syncNowMs = UdpSocket::NowMs();
@@ -2821,7 +3057,6 @@ void GTAIVAdapter::OnGameTick() {
     if (!s_loggedFirst) AdapterLog("[Adapter] First OnGameTick enter");
     std::function<void()> gameCb;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
         auto started=std::chrono::steady_clock::now();
         SafeSyncCall(this);
         auto us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-started).count();
@@ -2840,6 +3075,7 @@ void GTAIVAdapter::OnGameTick() {
             frames_=deviations_=hardSnaps_=0;
             syncUs_=worstUs_=deviationSum_=0;
         }
+        std::lock_guard<std::mutex> ulk(uiMutex_);
         gameCb = onGameTick_;
     }
     if (gameCb) SafeGameCbCall(gameCb);
@@ -2853,18 +3089,18 @@ void GTAIVAdapter::OnGameTick() {
 }
 
 bool GTAIVAdapter::ReadLocalPlayerState(PlayerStateSnapshot& out) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!hasCachedLocalState_) return false;
-    out = cachedLocalState_;
+    std::lock_guard<std::mutex> lock(outMutex_);
+    if (!outHasLocalState_) return false;
+    out = outLocalState_;
     return true;
 }
 
 bool GTAIVAdapter::ConsumeLocalShot(Vec3& muzzle, Vec3& target, uint32_t& weaponHash) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    while (!localShots_.empty() && UdpSocket::NowMs()-localShots_.front().created > 250) localShots_.pop_front();
-    if (localShots_.empty()) return false;
-    auto shot = localShots_.front();
-    localShots_.pop_front();
+    std::lock_guard<std::mutex> lock(outMutex_);
+    while (!outShots_.empty() && UdpSocket::NowMs()-outShots_.front().created > 250) outShots_.pop_front();
+    if (outShots_.empty()) return false;
+    auto shot = outShots_.front();
+    outShots_.pop_front();
     muzzle = shot.muzzle;
     target = shot.target;
     weaponHash = shot.weaponHash;
@@ -2872,74 +3108,88 @@ bool GTAIVAdapter::ConsumeLocalShot(Vec3& muzzle, Vec3& target, uint32_t& weapon
 }
 
 bool GTAIVAdapter::ConsumeLocalImpact(LocalImpactReport& out) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (localImpacts_.empty()) return false;
-    out = localImpacts_.front();
-    localImpacts_.pop_front();
+    std::lock_guard<std::mutex> lock(outMutex_);
+    if (outImpacts_.empty()) return false;
+    out = outImpacts_.front();
+    outImpacts_.pop_front();
     return true;
 }
 
 void GTAIVAdapter::PushIncomingImpact(uint16_t attackerId, float damage, uint32_t weaponHash, uint8_t hitKind, const Vec3& impulse) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (incomingImpacts_.size() < 32) {
-        incomingImpacts_.push_back({attackerId, hitKind, weaponHash, damage, impulse, UdpSocket::NowMs()});
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    if (pendingNetOps_.size() < 512) {
+        NetOp op{};
+        op.kind = NetOp::Kind::IncomingImpact;
+        op.playerId = attackerId;
+        op.fArg = damage;
+        op.uArg = weaponHash;
+        op.hitKind = hitKind;
+        op.vec0 = impulse;
+        op.stampMs = UdpSocket::NowMs();
+        pendingNetOps_.push_back(std::move(op));
     }
 }
 
 bool GTAIVAdapter::ConsumeVehicleCreateRequest(VehicleStateSnapshot& vs, uint32_t& localCarHandle) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!hasPendingVehCreate_) return false;
-    vs = pendingVehCreate_;
-    localCarHandle = pendingVehLocalHandle_;
-    hasPendingVehCreate_ = false;
+    std::lock_guard<std::mutex> lock(outMutex_);
+    if (!outHasVehCreate_) return false;
+    vs = outVehCreate_;
+    localCarHandle = outVehLocalHandle_;
+    outHasVehCreate_ = false;
     return true;
 }
 
 bool GTAIVAdapter::ConsumeLocalVehicleState(VehicleStateSnapshot& vs) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!hasCachedLocalVehState_) return false;
-    vs = cachedLocalVehState_;
+    std::lock_guard<std::mutex> lock(outMutex_);
+    if (!outHasLocalVehState_) return false;
+    vs = outLocalVehState_;
     return true;
 }
 
 void GTAIVAdapter::SetLocalAuthority(uint32_t id, bool owned) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = vehicles_.find(id);
-    if (it != vehicles_.end()) it->second.localAuthority = owned;
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::SetAuthority;
+    op.entityId = id;
+    op.flag = owned;
+    pendingNetOps_.push_back(std::move(op));
 }
 
 void GTAIVAdapter::BindCreatedVehicle(uint32_t localCarHandle, const VehicleStateSnapshot& vs) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    NetworkVehHandle vh;
-    vh.nativeHandle = localCarHandle;
-    vh.locallyDriven = true;
-    vh.colorsApplied = true;
-    vh.lastColors[0] = vs.colorPrimary;
-    vh.lastColors[1] = vs.colorSecondary;
-    vh.lastColors[2] = vs.colorExtra1;
-    vh.lastColors[3] = vs.colorExtra2;
-    vh.targetState = vs;
-    vehicles_[vs.entityId] = vh;
-    if (localCarHandle) {
-        localCarToNetId_[localCarHandle] = vs.entityId;
+    {
+        std::lock_guard<std::mutex> lock(netInMutex_);
+        NetOp op{};
+        op.kind = NetOp::Kind::BindVeh;
+        op.handle = localCarHandle;
+        op.vehState = vs;
+        pendingNetOps_.push_back(std::move(op));
     }
     AdapterLog("[Adapter] Bound local car handle=" + std::to_string(localCarHandle) + " -> netVehId=" + std::to_string(vs.entityId));
 }
 
 void GTAIVAdapter::ApplyLocalSpawn(const Vec3& pos, float health) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    pendingSpawnPos_ = pos;
-    pendingSpawnHealth_ = health;
-    pendingLocalSpawn_ = true;
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::LocalSpawn;
+    op.vec0 = pos;
+    op.fArg = health;
+    pendingNetOps_.push_back(std::move(op));
 }
 
 bool GTAIVAdapter::SpawnRemotePlayer(uint16_t playerId, const std::string& name, const PlayerStateSnapshot& initial) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    // A state packet can arrive before PlayerJoin. Preserve the live ped handle.
-    auto& h = remotePeds_[playerId];
-    h.pendingDelete = false;
-    h.name = name;
-    h.targetState = initial;
+    {
+        std::lock_guard<std::mutex> lock(netInMutex_);
+        NetOp op{};
+        op.kind = NetOp::Kind::SpawnRemote;
+        op.playerId = playerId;
+        op.str = name;
+        op.playerState = initial;
+        pendingNetOps_.push_back(std::move(op));
+    }
+    {
+        std::lock_guard<std::mutex> ulk(uiMutex_);
+        remoteMeta_[playerId].name = name;
+    }
     AdapterLog("[Adapter] Queued remote ped spawn id=" + std::to_string(playerId) +
                " name=" + name + " pos=(" + std::to_string(initial.position.x) + "," +
                std::to_string(initial.position.y) + "," + std::to_string(initial.position.z) + ")");
@@ -2947,108 +3197,118 @@ bool GTAIVAdapter::SpawnRemotePlayer(uint16_t playerId, const std::string& name,
 }
 
 void GTAIVAdapter::UpdateRemotePlayer(uint16_t playerId, const PlayerStateSnapshot& state) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = remotePeds_.find(playerId);
-    if (it != remotePeds_.end()) {
-        auto& rp = it->second;
-        rp.targetState = state;
-        if (rp.authSetMs != 0) {
-            if (state.vehicleId == rp.authVehicleId && state.seatIndex == rp.authSeatIndex) {
-                rp.authSetMs = 0;
-            } else if (UdpSocket::NowMs() - rp.authSetMs < 1500) {
-                rp.targetState.vehicleId = rp.authVehicleId;
-                rp.targetState.seatIndex = rp.authSeatIndex;
-                if (rp.authVehicleId != INVALID_ENTITY_ID) rp.targetState.moveFlags |= PMF_IN_VEHICLE;
-                else rp.targetState.moveFlags &= ~PMF_IN_VEHICLE;
-            } else {
-                rp.authSetMs = 0;
-            }
-        }
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    if (pendingNetOps_.size() < 512) {
+        NetOp op{};
+        op.kind = NetOp::Kind::UpdateRemote;
+        op.playerId = playerId;
+        op.playerState = state;
+        pendingNetOps_.push_back(std::move(op));
     }
 }
 
 void GTAIVAdapter::RemoveRemotePlayer(uint16_t playerId) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::erase_if(pendingShots_, [playerId](const auto& s) { return s.shooter == playerId; });
-    auto it = remotePeds_.find(playerId);
-    if (it != remotePeds_.end()) {
-        it->second.pendingDelete = true;
+    {
+        std::lock_guard<std::mutex> lock(netInMutex_);
+        NetOp op{};
+        op.kind = NetOp::Kind::RemoveRemote;
+        op.playerId = playerId;
+        pendingNetOps_.push_back(std::move(op));
+    }
+    {
+        std::lock_guard<std::mutex> ulk(uiMutex_);
+        remoteMeta_.erase(playerId);
     }
 }
 
 bool GTAIVAdapter::CreateNetworkVehicle(const VehicleStateSnapshot& vs) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto& vh = vehicles_[vs.entityId];
-    vh.pendingDelete = false;
-    vh.deleteDelayTicks = 0;
-    vh.targetState = vs;
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::CreateVeh;
+    op.vehState = vs;
+    pendingNetOps_.push_back(std::move(op));
     return true;
 }
 
 void GTAIVAdapter::UpdateNetworkVehicle(const VehicleStateSnapshot& vs) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = vehicles_.find(vs.entityId);
-    if (it != vehicles_.end()) {
-        it->second.targetState = vs;
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    if (pendingNetOps_.size() < 512) {
+        NetOp op{};
+        op.kind = NetOp::Kind::UpdateVeh;
+        op.vehState = vs;
+        pendingNetOps_.push_back(std::move(op));
     }
 }
 
 void GTAIVAdapter::RemoveNetworkVehicle(uint32_t entityId) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = vehicles_.find(entityId);
-    if (it != vehicles_.end()) {
-        it->second.pendingDelete = true;
-        it->second.deleteDelayTicks = 30;
-    }
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::RemoveVeh;
+    op.entityId = entityId;
+    pendingNetOps_.push_back(std::move(op));
 }
 
 void GTAIVAdapter::PutPlayerInVehicle(uint16_t playerId, uint32_t entityId, int8_t seat) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = remotePeds_.find(playerId);
-    if (it != remotePeds_.end()) {
-        it->second.targetState.vehicleId = entityId;
-        it->second.targetState.seatIndex = seat;
-        it->second.authVehicleId = entityId;
-        it->second.authSeatIndex = seat;
-        it->second.authSetMs = UdpSocket::NowMs();
-    }
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::PutInVeh;
+    op.playerId = playerId;
+    op.entityId = entityId;
+    op.seat = seat;
+    op.stampMs = UdpSocket::NowMs();
+    pendingNetOps_.push_back(std::move(op));
 }
 
 void GTAIVAdapter::SetWeather(int weatherId) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    pendingWeather_ = weatherId;
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::SetWeather;
+    op.iArg0 = weatherId;
+    pendingNetOps_.push_back(std::move(op));
 }
 
 void GTAIVAdapter::SetTime(int hour, int minute) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    pendingHour_ = hour;
-    pendingMinute_ = minute;
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    NetOp op{};
+    op.kind = NetOp::Kind::SetTime;
+    op.iArg0 = hour;
+    op.iArg1 = minute;
+    pendingNetOps_.push_back(std::move(op));
 }
 
 void GTAIVAdapter::FireRemoteWeaponShot(uint16_t shooter, const Vec3& muzzle, const Vec3& target, uint32_t weaponHash) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pendingShots_.size() < 128) pendingShots_.push_back({shooter, UdpSocket::NowMs(), muzzle, target, weaponHash});
+    std::lock_guard<std::mutex> lock(netInMutex_);
+    if (pendingNetOps_.size() < 512) {
+        NetOp op{};
+        op.kind = NetOp::Kind::RemoteShot;
+        op.playerId = shooter;
+        op.stampMs = UdpSocket::NowMs();
+        op.vec0 = muzzle;
+        op.vec1 = target;
+        op.uArg = weaponHash;
+        pendingNetOps_.push_back(std::move(op));
+    }
 }
 
 void GTAIVAdapter::PushChatMessage(const std::string& sender, const std::string& msg) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(uiMutex_);
     chatLines_.push_back({sender, msg, UdpSocket::NowMs()});
     if (chatLines_.size() > 12) chatLines_.erase(chatLines_.begin());
 }
 
 void GTAIVAdapter::PushNotification(const std::string& text) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(uiMutex_);
     activeNotification_ = text;
-    notificationUntilMs_ = UdpSocket::NowMs() + 5000;
+    notificationUntilMs_.store(UdpSocket::NowMs() + 5000);
 }
 
 void GTAIVAdapter::SetPlayerList(const std::vector<OverlayPlayerEntry>& list) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(uiMutex_);
     playerList_ = list;
 }
 
 void GTAIVAdapter::PushConsoleLog(const std::string& line) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(uiMutex_);
     consoleLines_.push_back(line);
     if (consoleLines_.size() > 14) consoleLines_.erase(consoleLines_.begin());
 }
@@ -3056,7 +3316,7 @@ void GTAIVAdapter::PushConsoleLog(const std::string& line) {
 // Panel coordinates are shared with the overlay quad below.
 std::pair<int,int> GTAIVAdapter::ScriptMenuFrame(const std::string& title,
     const std::vector<std::string>& items, int page, int pages) {
-    std::lock_guard lock(mutex_);
+    std::lock_guard<std::mutex> lock(uiMutex_);
     if(!g_gameHwnd || GetForegroundWindow()!=g_gameHwnd) return {-1,0};
     bool opened=!scriptMenuActive_.exchange(true);
     if (opened) {
@@ -3097,7 +3357,7 @@ std::pair<int,int> GTAIVAdapter::ScriptMenuFrame(const std::string& title,
 }
 
 void GTAIVAdapter::CloseScriptMenu() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard<std::mutex> lock(uiMutex_);
     if(scriptMenuActive_.exchange(false)) {
         while(g_menuCursorAdjust>0) { ShowCursor(FALSE); --g_menuCursorAdjust; }
     }
@@ -3169,6 +3429,17 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
         s_lastEnterPressMs = 0;
     }
 
+    uint64_t nowMsFast = UdpSocket::NowMs();
+    if (scriptMenuActive_) {
+        bool expired = false;
+        { std::lock_guard<std::mutex> lock(uiMutex_); expired = nowMsFast > scriptMenuUpdated_ + 700; }
+        if (expired) CloseScriptMenu();
+    }
+    if (!scriptMenuActive_.load() && !consoleOpen_.load() && !showPlayerList_.load() &&
+        nowMsFast >= notificationUntilMs_.load()) {
+        return;
+    }
+
     // Use a full D3D9 stateblock so we never corrupt GTA IV's deferred shaders/render targets
     if(!g_overlayState && FAILED(dev->CreateStateBlock(D3DSBT_ALL,&g_overlayState))) return;
     auto* sb=g_overlayState;
@@ -3190,15 +3461,10 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     std::vector<std::string> menuItems;
     std::string chatInputCopy;
     std::string consoleInputCopy;
-    uint64_t nowMs = UdpSocket::NowMs();
+    uint64_t nowMs = nowMsFast;
 
-    if(scriptMenuActive_) {
-        bool expired=false;
-        { std::lock_guard lock(mutex_); expired=nowMs > scriptMenuUpdated_+700; }
-        if(expired) CloseScriptMenu();
-    }
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(uiMutex_);
         menuCopy=scriptMenuActive_.load();
         if(menuCopy) {
             menuTitle=scriptMenuTitle_; menuItems=scriptMenuItems_;
@@ -3206,10 +3472,10 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
         }
         playersCopy = playerList_;
         consoleCopy = consoleLines_;
-        consoleOpenCopy = consoleOpen_;
-        showListCopy = showPlayerList_;
+        consoleOpenCopy = consoleOpen_.load();
+        showListCopy = showPlayerList_.load();
         consoleInputCopy = consoleInput_;
-        if (nowMs < notificationUntilMs_) notif = activeNotification_;
+        if (nowMs < notificationUntilMs_.load()) notif = activeNotification_;
     }
 
     // Reuse the uploaded texture while its contents are unchanged.
@@ -3354,21 +3620,21 @@ uint32_t GTAIVAdapter::GetLocalPedHandle() const {
 }
 
 bool GTAIVAdapter::IsRemotePlayerActive(uint16_t serverId) const {
-    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
-    return remotePeds_.find(serverId) != remotePeds_.end();
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(uiMutex_));
+    return remoteMeta_.find(serverId) != remoteMeta_.end();
 }
 
 uint32_t GTAIVAdapter::GetRemotePedHandle(uint16_t serverId) const {
-    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
-    auto it = remotePeds_.find(serverId);
-    if (it != remotePeds_.end()) return it->second.nativeHandle;
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(uiMutex_));
+    auto it = remoteMeta_.find(serverId);
+    if (it != remoteMeta_.end()) return it->second.nativeHandle;
     return 0;
 }
 
 std::string GTAIVAdapter::GetRemotePlayerName(uint16_t serverId) const {
-    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
-    auto it = remotePeds_.find(serverId);
-    if (it != remotePeds_.end()) return it->second.name;
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(uiMutex_));
+    auto it = remoteMeta_.find(serverId);
+    if (it != remoteMeta_.end()) return it->second.name;
     return {};
 }
 
@@ -3468,7 +3734,7 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             if (wParam == VK_RETURN) {
                 if (!consoleInput_.empty()) {
                     if (consoleInput_ == "clear") {
-                        std::lock_guard<std::mutex> lock(mutex_);
+                        std::lock_guard<std::mutex> lock(uiMutex_);
                         consoleLines_.clear();
                     } else if (onConsoleCmd_) {
                         onConsoleCmd_(consoleInput_);
