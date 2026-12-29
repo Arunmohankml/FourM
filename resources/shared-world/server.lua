@@ -38,18 +38,30 @@ AddEventHandler('playerDropped',function()
     for _,e in pairs(entities) do e.seen[source]=nil end
 end)
 RegisterNetEvent('world:pose')
-AddEventHandler('world:pose',function(id,epoch,x,y,z,h,speed,ragdoll)
+AddEventHandler('world:pose',function(id,epoch,x,y,z,h,speed,ragdoll,vx,vy,vz,pitch,roll,hp,flags)
     local e=entities[id]
     if not e or e.owner~=source or source==0 or e.epoch~=epoch or e.last==tick then return end
     local limit=e.kind=='ped' and 9 or 55
     if not (valid(x) and valid(y) and valid(z) and valid(h) and valid(speed)) or speed<0 or speed>limit then return end
-    local reach=2+limit*.125*(tick-e.last)
+    local reach=2+limit*.125*math.max(1,tick-e.last)
     if (x-e.x)^2+(y-e.y)^2+(z-e.z)^2>reach^2 then return end
     e.last=tick
     ragdoll=e.kind=='ped' and ragdoll==true
-    if e.x~=x or e.y~=y or e.z~=z or e.h~=h or e.speed~=speed or (e.ragdoll or false)~=ragdoll then
+    local hasExtra=(vx~=nil or vy~=nil or vz~=nil or pitch~=nil or roll~=nil or hp~=nil or flags~=nil)
+    vx=type(vx)=='number' and vx or 0
+    vy=type(vy)=='number' and vy or 0
+    vz=type(vz)=='number' and vz or 0
+    pitch=type(pitch)=='number' and pitch or 0
+    roll=type(roll)=='number' and roll or 0
+    hp=type(hp)=='number' and hp or (e.kind=='ped' and 100 or 1000)
+    flags=type(flags)=='number' and flags or 0
+    if e.x~=x or e.y~=y or e.z~=z or e.h~=h or e.speed~=speed or (e.ragdoll or false)~=ragdoll or
+        (hasExtra and ((e.vx or 0)~=vx or (e.vy or 0)~=vy or (e.vz or 0)~=vz or
+        (e.hp or 0)~=hp or (e.flags or 0)~=flags)) then
         e.ragdoll=ragdoll
         e.x,e.y,e.z,e.h,e.speed=x,y,z,h,speed
+        e.hasExtra=hasExtra or e.hasExtra
+        e.vx,e.vy,e.vz,e.pitch,e.roll,e.hp,e.flags=vx,vy,vz,pitch,roll,hp,flags
         e.revision=e.revision+1
     end
 end)
@@ -158,10 +170,21 @@ local function stream()
             if e.seen[p]~=e.revision then
                 if p~=e.owner or e.sentEpoch~=e.epoch or not e.seen[p] then
                     if ready[p]==2 and e.seen[p] and e.sentEpoch==e.epoch then
-                        TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false)
+                        if e.hasExtra then
+                            TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false,
+                                e.vx or 0,e.vy or 0,e.vz or 0,e.pitch or 0,e.roll or 0,e.hp or -1,e.flags or 0)
+                        else
+                            TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false)
+                        end
                     else
-                        TriggerClientEvent('world:in',p,id,e.kind,e.model,e.driver,e.x,e.y,e.z,e.h,
-                            e.speed,e.epoch,p==e.owner,e.ragdoll or false)
+                        if e.hasExtra then
+                            TriggerClientEvent('world:in',p,id,e.kind,e.model,e.driver,e.x,e.y,e.z,e.h,
+                                e.speed,e.epoch,p==e.owner,e.ragdoll or false,
+                                e.vx or 0,e.vy or 0,e.vz or 0,e.pitch or 0,e.roll or 0,e.hp or -1,e.flags or 0)
+                        else
+                            TriggerClientEvent('world:in',p,id,e.kind,e.model,e.driver,e.x,e.y,e.z,e.h,
+                                e.speed,e.epoch,p==e.owner,e.ragdoll or false)
+                        end
                     end
                 end
                 e.seen[p]=e.revision
@@ -169,7 +192,7 @@ local function stream()
         end
         e.sentEpoch=e.epoch
     end
-    if tick%4==0 then populate(players) end
-    SetTimeout(125,stream)
+    if tick%10==0 then populate(players) end
+    SetTimeout(50,stream)
 end
-SetTimeout(125,stream)
+SetTimeout(50,stream)
