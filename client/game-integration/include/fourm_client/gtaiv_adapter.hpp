@@ -159,6 +159,9 @@ private:
         uint32_t lastAmmo = 0;
         uint16_t lastClipAmmo = 0xffff;
         uint64_t nextRagdollMs = 0;
+        uint64_t ragdollEndedMs = 0;
+        uint64_t nextIdleClearMs = 0;
+        bool wasRagdoll = false;
         Vec3 lastAim{};
         bool pendingDelete = false;
         bool wasMoving = false;

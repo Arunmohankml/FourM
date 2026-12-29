@@ -721,6 +721,10 @@ constexpr uint32_t HASH_SET_CAR_FORWARD_SPEED   = 0x65BB0060;
 constexpr uint32_t HASH_WARP_INTO_PASSENGER     = 0x172376FE;
 constexpr uint32_t HASH_WARP_FROM_CAR_COORD     = 0x6A77506A;
 constexpr uint32_t HASH_CLEAR_CHAR_TASKS        = 0x4AB470F3;
+constexpr uint32_t HASH_CLEAR_CHAR_TASKS_IMM    = 0x3C116620;
+constexpr uint32_t HASH_CLEAR_CHAR_SEC_TASK     = 0x7FC96DD5;
+constexpr uint32_t HASH_IS_CHAR_GETTING_UP      = 0x4A906237;
+constexpr uint32_t HASH_GET_CHAR_SPEED          = 0x3E156AFC;
 constexpr uint32_t HASH_GET_OFFSET_WORLD_COORDS = 0x737F24F9;
 constexpr uint32_t HASH_TASK_COMBAT             = 0x1F157FD3;
 // Additional verified GTA IV 1.0.7.0 native hashes (Four-MP / IVMultiplayer)
@@ -2711,6 +2715,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
     auto fnAimCoord = ResolveNative(HASH_TASK_AIM_GUN_AT_COORD);
     auto fnShootCoord = ResolveNative(HASH_TASK_SHOOT_AT_COORD);
     auto fnClearTasks = ResolveNative(HASH_CLEAR_CHAR_TASKS);
+    auto fnClearTasksImm = ResolveNative(HASH_CLEAR_CHAR_TASKS_IMM);
+    auto fnClearSecTask = ResolveNative(HASH_CLEAR_CHAR_SEC_TASK);
+    auto fnIsGettingUp = ResolveNative(HASH_IS_CHAR_GETTING_UP);
+    auto fnGetCharSpeed = ResolveNative(HASH_GET_CHAR_SPEED);
     auto fnDefVar = ResolveNative(HASH_SET_CHAR_VARIATION_DEF);
     auto fnFakeName = ResolveNative(HASH_GIVE_PED_FAKE_NAME);
     auto fnAddBlip = ResolveNative(HASH_ADD_BLIP_FOR_CHAR);
@@ -3111,21 +3119,41 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     InvokeNativeVoid(fnSetDuck ? fnSetDuck : fnToggleDuck, rp.nativeHandle, uint32_t(crouch));
                 }
                 bool ragdoll = (rp.targetState.moveFlags & PMF_RAGDOLL) != 0;
-                if (ragdoll && nowMs >= rp.nextRagdollMs) {
-                    if (!InvokeNativeRet<int>(ResolveNative(0x3E251ADE),0,rp.nativeHandle)) {
-                        InvokeNativeVoid(ResolveNative(0x1A0F56C5),rp.nativeHandle,100,750,0,1,1,0);
-                        const auto& v=rp.targetState.velocity;
-                        InvokeNativeVoid(fnSetCharVel,rp.nativeHandle,v.x,v.y,v.z);
-                    } else if (dist > .32f && !command.snap) {
-                        // Let local joints simulate freely. Correct only root drift.
-                        const auto& v = command.velocity;
-                        InvokeNativeVoid(fnSetCharVel,rp.nativeHandle,v.x,v.y,v.z);
+                bool inRagdollNow = (InvokeNativeRet<int>(ResolveNative(0x3E251ADE), 0, rp.nativeHandle) != 0);
+                if (ragdoll) {
+                    if (!rp.wasRagdoll) {
+                        rp.wasRagdoll = true;
+                        rp.ragdollEndedMs = 0;
+                        rp.wasMoving = false;
+                        rp.drive.refresh = 0;
+                        if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                        if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                     }
-                    rp.nextRagdollMs=nowMs+90;
-                } else if (!ragdoll && rp.nextRagdollMs) {
-                    InvokeNativeVoid(ResolveNative(0x762301C8),rp.nativeHandle,1);
-                    rp.nextRagdollMs=0;
+                    if (nowMs >= rp.nextRagdollMs) {
+                        if (!inRagdollNow) {
+                            InvokeNativeVoid(ResolveNative(0x1A0F56C5), rp.nativeHandle, 100, 750, 0, 1, 1, 0);
+                            const auto& v = rp.targetState.velocity;
+                            InvokeNativeVoid(fnSetCharVel, rp.nativeHandle, v.x, v.y, v.z);
+                        } else if (dist > .32f && !command.snap) {
+                            // Let local joints simulate freely. Correct only root drift.
+                            const auto& v = command.velocity;
+                            InvokeNativeVoid(fnSetCharVel, rp.nativeHandle, v.x, v.y, v.z);
+                        }
+                        rp.nextRagdollMs = nowMs + 90;
+                    }
+                } else if (rp.wasRagdoll || inRagdollNow || rp.nextRagdollMs) {
+                    InvokeNativeVoid(ResolveNative(0x762301C8), rp.nativeHandle, 1);
+                    if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
+                    rp.wasRagdoll = false;
+                    rp.nextRagdollMs = 0;
+                    if (rp.ragdollEndedMs == 0) rp.ragdollEndedMs = nowMs;
+                    rp.wasMoving = false;
+                    rp.drive.refresh = 0;
+                    rp.nextIdleClearMs = 0;
                 }
+                bool isGettingUpNow = !ragdoll && fnIsGettingUp &&
+                                      (InvokeNativeRet<int>(fnIsGettingUp, 0, rp.nativeHandle) != 0);
                 auto clip = FindClip(rp.targetState);
                 const auto& target = rp.targetState;
                 ScriptClip scripted{target.scriptGroup.c_str(),target.scriptAnim.c_str(),8};
@@ -3134,6 +3162,19 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 bool strike = clip && IsStrike(rp.targetState);
                 if (ragdoll || command.airborne || (rp.targetState.moveFlags & PMF_SWIMMING) ||
                     (!strike && (rp.targetState.moveFlags & (PMF_MELEE | PMF_AIMING | PMF_FIRING)))) clip = nullptr;
+                if (isGettingUpNow &&
+                    ((rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs > 550) ||
+                     command.move || command.jump || clip != nullptr)) {
+                    auto fnClr = fnClearTasksImm ? fnClearTasksImm : fnClearTasks;
+                    if (fnClr) InvokeNativeVoid(fnClr, rp.nativeHandle);
+                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
+                    if (fnSetCharCoordsNoOff && dist > 0.25f) {
+                        InvokeNativeVoid(fnSetCharCoordsNoOff, rp.nativeHandle,
+                            rp.targetState.position.x, rp.targetState.position.y, rp.targetState.position.z);
+                    }
+                    isGettingUpNow = false;
+                    rp.ragdollEndedMs = 0;
+                }
                 if (clip && (rp.activeClip != clip->nameKey ||
                     (strike && rp.lastStrikePhase > rp.targetState.animPhase + 18000))) {
                     rp.nextClipMs = 0;
@@ -3141,7 +3182,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 if (strike) rp.lastStrikePhase = rp.targetState.animPhase;
                 if (!clip && rp.activeClip) {
-                    if (!ragdoll && !command.airborne && !rp.strikeStartedMs) InvokeNativeVoid(fnClearTasks,rp.nativeHandle);
+                    if (!ragdoll && !command.airborne) {
+                        if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                        if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
+                    }
                     rp.strikeStartedMs = 0;
                     rp.drive.refresh = 0;
                     rp.activeClip = 0;
@@ -3188,23 +3232,49 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                 }
                 bool meleePlaying = (nowMs < rp.nextMeleeFallbackMs);
+                bool senderIdle = !clip && !meleePlaying && !ragdoll && !isGettingUpNow &&
+                                  !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
+                                  MovementPhase(rp.targetState) == Phase::Idle &&
+                                  !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING |
+                                                                PMF_SWIMMING | PMF_CROUCHING | PMF_ENTERING_VEH));
+                float remoteSpeed = 0.0f;
+                if (senderIdle && fnGetCharSpeed) {
+                    InvokeNativeVoid(fnGetCharSpeed, rp.nativeHandle, reinterpret_cast<uint32_t>(&remoteSpeed));
+                }
                 if (!clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
-                    command.move && fnGoStraight) {
+                    !ragdoll && command.move && fnGoStraight) {
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
                                      groundZ,command.mode,uint32_t(900));
+                } else if (senderIdle && (command.stop || rp.wasMoving || remoteSpeed > 0.16f ||
+                                          (rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs < 1500 && nowMs >= rp.nextIdleClearMs))) {
+                    if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
+                    rp.nextIdleClearMs = nowMs + 160;
                 } else if (!clip && !meleePlaying && !pedInAirNow && !pedJumpAnimNow && command.stop &&
                            !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
-                    InvokeNativeVoid(fnClearTasks,rp.nativeHandle);
+                    if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                 }
                 if (!clip && std::abs(command.playback - rp.playback) > .045f) {
                     InvokeNativeVoid(fnMoveSpeed,rp.nativeHandle,command.playback);
                     rp.playback = command.playback;
                 }
-                rp.wasMoving = !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow && command.mode != 0;
+                rp.wasMoving = !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow && !ragdoll && command.mode != 0;
                 // Preserve the engine's foot placement and jump impulse; only correct velocity on drift or airborne arcs.
+                // Never inject horizontal SET_CHAR_VELOCITY when the sender is Idle, or Euphoria plays phantom walk steps.
                 bool jumpLaunching = command.jump || (pedJumpAnimNow && !pedInAirNow) ||
                                      (rp.drive.lastJump > 0 && nowMs - rp.drive.lastJump < 240 && command.velocity.z <= 0.25f);
-                if (!ragdoll && !jumpLaunching && (command.airborne || command.snap || command.stop ||
+                if (senderIdle) {
+                    if (command.stop || remoteSpeed > 0.16f) {
+                        InvokeNativeVoid(fnSetCharVel, rp.nativeHandle, 0.0f, 0.0f, std::min(0.0f, command.velocity.z));
+                    }
+                    if (!command.snap && dist > 0.16f && dist < 5.0f && fnSetCharCoordsNoOff) {
+                        float blendX = curX + dx * 0.22f;
+                        float blendY = curY + dy * 0.22f;
+                        float blendZ = curZ + dz * 0.22f;
+                        InvokeNativeVoid(fnSetCharCoordsNoOff, rp.nativeHandle, blendX, blendY, blendZ);
+                    }
+                } else if (!ragdoll && !jumpLaunching && (command.airborne || command.snap || command.stop ||
                     dist > (rp.wasMoving ? .35f : .08f))) {
                     auto v = command.velocity;
                     InvokeNativeVoid(fnSetCharVel,rp.nativeHandle,v.x,v.y,v.z);
