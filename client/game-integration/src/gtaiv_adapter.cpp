@@ -463,6 +463,20 @@ constexpr uint32_t HASH_TASK_ENTER_CAR_PASS     = 0x0A2C70AF;
 constexpr uint32_t HASH_IS_PASSENGER_SEAT_FREE  = 0x1BDA0DA5;
 constexpr uint32_t HASH_GET_CHAR_PASSENGER_SEAT = 0x5E756B51;
 constexpr uint32_t HASH_GET_VEH_WOULD_ENTER     = 0x20430265;
+constexpr uint32_t HASH_GET_DOOR_ANGLE_RATIO    = 0x44EA2669;
+constexpr uint32_t HASH_SET_CAR_DOOR_LATCHED    = 0x0EAD6CFB;
+constexpr uint32_t HASH_HAS_CHAR_DAMAGED_CAR    = 0x30A65021;
+constexpr uint32_t HASH_HAS_CHAR_DAMAGED_CHAR   = 0x1DD624A0;
+constexpr uint32_t HASH_HAS_CHAR_DAMAGED_WEP    = 0x6DB26E07;
+constexpr uint32_t HASH_CLEAR_LAST_DAMAGE_ENT   = 0x0AB9317B;
+constexpr uint32_t HASH_CLEAR_LAST_WEP_DMG      = 0x718508B4;
+constexpr uint32_t HASH_IS_CHAR_TOUCHING_VEH    = 0x307A4B8E;
+constexpr uint32_t HASH_SET_CAR_DENSITY_MULT    = 0x0AA73A12;
+constexpr uint32_t HASH_SET_RAND_CAR_DENSITY    = 0x073505E0;
+constexpr uint32_t HASH_SET_PARKED_CAR_DENSITY  = 0x010C7044;
+constexpr uint32_t HASH_SET_PED_DENSITY_MULT    = 0x540F2DF7;
+constexpr uint32_t HASH_SET_SCEN_PED_DENSITY    = 0x3F0022F7;
+constexpr uint32_t HASH_SWITCH_AMBIENT_PLANES   = 0x4E637988;
 
 static const char* g_syncPhase = "idle";
 
@@ -536,6 +550,7 @@ static void ReadFullVehicleSnapshot(GTAIVAdapter& adapter, uint32_t carHandle, u
     auto fnIsUpsideDown = adapter.ResolveNative(HASH_IS_CAR_UPSIDEDOWN);
     auto fnGetLock = adapter.ResolveNative(HASH_GET_CAR_LOCK_STATUS);
     auto fnIsDoorOpen = adapter.ResolveNative(HASH_IS_CAR_DOOR_FULLY_OPEN);
+    auto fnGetDoorAngle = adapter.ResolveNative(HASH_GET_DOOR_ANGLE_RATIO);
     auto fnIsDoorDmg = adapter.ResolveNative(HASH_IS_CAR_DOOR_DAMAGED);
     auto fnIsTyreBurst = adapter.ResolveNative(HASH_IS_CAR_TYRE_BURST);
 
@@ -606,7 +621,16 @@ static void ReadFullVehicleSnapshot(GTAIVAdapter& adapter, uint32_t carHandle, u
 
     uint8_t openMask = 0, dmgMask = 0, tyreMask = 0;
     for (int d = 0; d < 6; ++d) {
-        if (fnIsDoorOpen && InvokeNativeRet<int>(fnIsDoorOpen, 0, carHandle, static_cast<uint32_t>(d)) != 0) openMask |= (1u << d);
+        bool fullyOpen = (fnIsDoorOpen && InvokeNativeRet<int>(fnIsDoorOpen, 0, carHandle, static_cast<uint32_t>(d)) != 0);
+        float angleRatio = 0.0f;
+        if (fnGetDoorAngle) {
+            InvokeNativeVoid(fnGetDoorAngle, carHandle, static_cast<uint32_t>(d), reinterpret_cast<uint32_t>(&angleRatio));
+        }
+        if (!std::isfinite(angleRatio)) angleRatio = 0.0f;
+        angleRatio = std::clamp(angleRatio, 0.0f, 1.0f);
+        if (fullyOpen && angleRatio < 0.95f) angleRatio = 1.0f;
+        out.doorAngle[d] = static_cast<uint8_t>(std::lround(angleRatio * 255.0f));
+        if (fullyOpen || angleRatio > 0.06f) openMask |= (1u << d);
         if (fnIsDoorDmg && InvokeNativeRet<int>(fnIsDoorDmg, 0, carHandle, static_cast<uint32_t>(d)) != 0) dmgMask |= (1u << d);
     }
     for (int t = 0; t < 8; ++t) {
@@ -1156,21 +1180,48 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         }
         pendingLocalSpawn_ = false;
     }
-    if (pendingWeather_ >= 0) {
-        g_syncPhase = "weather";
-        int weather=-1;
-        InvokeNativeVoid(ResolveNative(0x27E421EA),&weather);
-        if (weather!=pendingWeather_)
-            InvokeNativeVoid(ResolveNative(HASH_FORCE_WEATHER_NOW), static_cast<uint32_t>(pendingWeather_));
-        pendingWeather_ = -1;
-    }
-    if (pendingHour_ >= 0 && pendingMinute_ >= 0) {
-        g_syncPhase = "time";
-        int hour=-1,minute=-1;
-        InvokeNativeVoid(ResolveNative(0x384B3876),&hour,&minute);
-        if (hour!=pendingHour_ || minute!=pendingMinute_)
-            InvokeNativeVoid(ResolveNative(HASH_SET_TIME_OF_DAY), static_cast<uint32_t>(pendingHour_), static_cast<uint32_t>(pendingMinute_));
-        pendingHour_ = pendingMinute_ = -1;
+    {
+        uint64_t nowMs = UdpSocket::NowMs();
+        if (pendingWeather_ >= 0) {
+            syncedWeather_ = pendingWeather_;
+            pendingWeather_ = -1;
+            nextWorldLockMs_ = 0;
+        }
+        if (pendingHour_ >= 0 && pendingMinute_ >= 0) {
+            syncedHour_ = pendingHour_;
+            syncedMinute_ = pendingMinute_;
+            pendingHour_ = pendingMinute_ = -1;
+            nextWorldLockMs_ = 0;
+        }
+        if (nowMs >= nextWorldLockMs_ && (syncedWeather_ >= 0 || (syncedHour_ >= 0 && syncedMinute_ >= 0))) {
+            nextWorldLockMs_ = nowMs + 2000;
+            if (syncedWeather_ >= 0) {
+                g_syncPhase = "weather";
+                int weather = -1;
+                InvokeNativeVoid(ResolveNative(0x27E421EA), &weather);
+                if (weather != syncedWeather_) {
+                    InvokeNativeVoid(ResolveNative(HASH_FORCE_WEATHER_NOW), static_cast<uint32_t>(syncedWeather_));
+                }
+            }
+            if (syncedHour_ >= 0 && syncedMinute_ >= 0) {
+                g_syncPhase = "time";
+                int hour = -1, minute = -1;
+                InvokeNativeVoid(ResolveNative(0x384B3876), &hour, &minute);
+                if (hour != syncedHour_ || minute != syncedMinute_) {
+                    InvokeNativeVoid(ResolveNative(HASH_SET_TIME_OF_DAY), static_cast<uint32_t>(syncedHour_), static_cast<uint32_t>(syncedMinute_));
+                }
+            }
+        }
+        // Keep single-player unsynced random traffic/peds off so shared-world synced entities are authoritative.
+        if (!preloadStandby_.load() && nowMs >= nextDensitySuppressMs_) {
+            nextDensitySuppressMs_ = nowMs + 500;
+            if (auto fn = ResolveNative(HASH_SET_CAR_DENSITY_MULT)) InvokeNativeVoid(fn, 0.0f);
+            if (auto fn = ResolveNative(HASH_SET_RAND_CAR_DENSITY)) InvokeNativeVoid(fn, 0.0f);
+            if (auto fn = ResolveNative(HASH_SET_PARKED_CAR_DENSITY)) InvokeNativeVoid(fn, 0.0f);
+            if (auto fn = ResolveNative(HASH_SET_PED_DENSITY_MULT)) InvokeNativeVoid(fn, 0.0f);
+            if (auto fn = ResolveNative(HASH_SET_SCEN_PED_DENSITY)) InvokeNativeVoid(fn, 0.0f, 0.0f);
+            if (auto fn = ResolveNative(HASH_SWITCH_AMBIENT_PLANES)) InvokeNativeVoid(fn, uint32_t(0));
+        }
     }
 
     {
@@ -1334,6 +1385,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 lastLocalSampleMs_ = nowMs;
                 snap.position = newPos;
                 snap.heading = h;
+                if (hasCachedLocalState_ && hp < lastObservedLocalHp_ - 1 && (nowMs - lastLocalContactMs_ > 150)) {
+                    lastLocalHpDropMs_ = nowMs;
+                }
+                lastObservedLocalHp_ = hp;
                 snap.health = static_cast<float>(hp);
                 snap.armor = static_cast<float>(armour);
                 snap.modelHash = DEFAULT_MP_PED_MODEL;
@@ -1708,6 +1763,11 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                                     vit->second.targetState = full;
                                     cachedLocalVehState_ = full;
                                     hasCachedLocalVehState_ = true;
+                                    if (snap.seatIndex == 0) {
+                                        lastDrivenCarHandle_ = carHandle;
+                                        lastDrivenCarVel_ = full.velocity;
+                                        lastDrivenCarMs_ = nowMs;
+                                    }
                                 } else {
                                     hasPrevLocalVehRot_ = false;
                                 }
@@ -1720,6 +1780,33 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                 } else {
                     hasPrevLocalVehRot_ = false;
+                    // Capture doors opened/broken on foot on nearby unoccupied network cars.
+                    if (nowMs >= nextDoorScanMs_) {
+                        nextDoorScanMs_ = nowMs + 100;
+                        auto fnCarPos = ResolveNative(HASH_GET_CAR_COORDINATES);
+                        for (auto& [vid, vh] : vehicles_) {
+                            if (vh.pendingDelete || !vehExists(vh.nativeHandle)) continue;
+                            if (vh.targetState.ownerPlayerId != INVALID_PLAYER_ID &&
+                                vh.targetState.driverPlayerId != INVALID_PLAYER_ID) continue;
+                            float cx = vh.targetState.position.x, cy = vh.targetState.position.y, cz = vh.targetState.position.z;
+                            if (fnCarPos) InvokeNativeVoid(fnCarPos, vh.nativeHandle, &cx, &cy, &cz);
+                            float d2 = (cx - x)*(cx - x) + (cy - y)*(cy - y) + (cz - z)*(cz - z);
+                            if (d2 > 36.0f) continue;
+                            VehicleStateSnapshot probed = vh.targetState;
+                            probed.entityId = vid;
+                            ReadFullVehicleSnapshot(*this, vh.nativeHandle, nowMs, probed);
+                            if (probed.doorOpenMask != vh.targetState.doorOpenMask ||
+                                probed.doorDamagedMask != vh.targetState.doorDamagedMask ||
+                                std::memcmp(probed.doorAngle, vh.targetState.doorAngle, sizeof(probed.doorAngle)) != 0) {
+                                vh.targetState.doorOpenMask = probed.doorOpenMask;
+                                vh.targetState.doorDamagedMask = probed.doorDamagedMask;
+                                std::memcpy(vh.targetState.doorAngle, probed.doorAngle, sizeof(probed.doorAngle));
+                                cachedLocalVehState_ = probed;
+                                hasCachedLocalVehState_ = true;
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 if (!hasCachedLocalState_) {
@@ -1767,9 +1854,9 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             if (contactPed) InvokeNativeVoid(getCoords, contactPed, &contactPos.x, &contactPos.y, &contactPos.z);
         }
     }
-    auto applyContact = [&](int amount, bool knockdown, Vec3 velocity) {
+    auto applyContact = [&](int amount, bool knockdown, Vec3 velocity, uint64_t cooldownMs = 400) {
         uint64_t now = UdpSocket::NowMs();
-        if (!contactPed || now - lastLocalContactMs_ < 400) return;
+        if (!contactPed || now - lastLocalContactMs_ < cooldownMs) return;
         auto getHealth = ResolveNative(HASH_GET_CHAR_HEALTH);
         auto damage = ResolveNative(0x6045426E);
         if (!getHealth || !damage) return;
@@ -1792,6 +1879,26 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                              velocity.x, velocity.y, velocity.z);
         }
     };
+
+    // Apply server-validated attacker-side impact events (vehicle ram, melee, bullet latency compensation)
+    {
+        uint64_t nowImp = UdpSocket::NowMs();
+        while (!incomingImpacts_.empty()) {
+            auto imp = incomingImpacts_.front();
+            incomingImpacts_.pop_front();
+            if (!contactPed || nowImp - imp.receivedMs > 1200) continue;
+            if (imp.hitKind == 3) {
+                applyContact(std::clamp(static_cast<int>(imp.damage), 4, 45), true, imp.impulse, 420);
+            } else if (imp.hitKind == 1) {
+                applyContact(std::clamp(static_cast<int>(imp.damage), 4, 30), false, {}, 280);
+            } else if (imp.hitKind == 2) {
+                if (nowImp - lastLocalHpDropMs_ >= 240 && nowImp - lastBulletImpactMs_ >= 90) {
+                    lastBulletImpactMs_ = nowImp;
+                    applyContact(std::clamp(static_cast<int>(imp.damage), 4, 45), false, {}, 90);
+                }
+            }
+        }
+    }
 
     for (auto it = vehicles_.begin(); it != vehicles_.end();) {
         auto& vh = it->second;
@@ -1856,14 +1963,19 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         } else if (vh.nativeHandle != 0 && !vh.locallyDriven) {
             const auto& ts = vh.targetState;
             if (contactPed && !vh.localAuthority && !(ts.flags & VF_DEAD)) {
-                Vec3 delta = contactPos - ts.position;
+                Vec3 deltaNow = contactPos - ts.position;
+                Vec3 deltaLead = contactPos - (ts.position + ts.velocity * 0.08f);
                 float speed = ts.velocity.Length();
-                float approach = delta.x*ts.velocity.x + delta.y*ts.velocity.y;
-                if (speed > 3.f && delta.LengthSq() < 36.f && approach > 0.f &&
-                    !InvokeNativeRet<int>(ResolveNative(HASH_IS_CHAR_IN_ANY_CAR),0,contactPed) &&
-                    InvokeNativeRet<int>(ResolveNative(0x307A4B8E),0,contactPed,vh.nativeHandle)) {
-                    applyContact(std::clamp(int(speed*2.f), 6, 35), true,
-                                 {ts.velocity.x*.45f, ts.velocity.y*.45f, 3.f});
+                float approach = deltaNow.x * ts.velocity.x + deltaNow.y * ts.velocity.y;
+                float hDistSqNow = deltaNow.x * deltaNow.x + deltaNow.y * deltaNow.y;
+                float hDistSqLead = deltaLead.x * deltaLead.x + deltaLead.y * deltaLead.y;
+                bool closeOverlap = (std::min(hDistSqNow, hDistSqLead) < 2.25f * 2.25f) &&
+                                    (std::abs(deltaNow.z) < 1.4f) && (speed > 3.5f) && (approach > 1.0f);
+                if (speed > 1.8f && deltaNow.LengthSq() < 49.f && approach > 0.f &&
+                    !InvokeNativeRet<int>(ResolveNative(HASH_IS_CHAR_IN_ANY_CAR), 0, contactPed) &&
+                    (closeOverlap || InvokeNativeRet<int>(ResolveNative(HASH_IS_CHAR_TOUCHING_VEH), 0, contactPed, vh.nativeHandle))) {
+                    applyContact(std::clamp(int(speed * 2.2f), 6, 35), true,
+                                 {ts.velocity.x * .5f, ts.velocity.y * .5f, 3.2f}, 420);
                 }
             }
             uint32_t h = vh.nativeHandle;
@@ -1939,19 +2051,55 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (fnLockDoors) InvokeNativeVoid(fnLockDoors, h, static_cast<uint32_t>(ts.lockStatus));
                 vh.lastLockStatus = ts.lockStatus;
             }
-            uint8_t doorDiff = vh.lastDoorOpenMask ^ ts.doorOpenMask;
             uint8_t dmgDiff = vh.lastDoorDamagedMask ^ ts.doorDamagedMask;
-            for (int d = 0; d < 6; ++d) {
-                if (doorDiff & (1u << d)) {
-                    if (ts.doorOpenMask & (1u << d)) {
-                        if (fnOpenDoor) InvokeNativeVoid(fnOpenDoor, h, static_cast<uint32_t>(d));
-                    } else {
-                        if (fnShutDoor) InvokeNativeVoid(fnShutDoor, h, static_cast<uint32_t>(d));
+            auto fnGetDoorAngle = ResolveNative(HASH_GET_DOOR_ANGLE_RATIO);
+            auto fnCtrlDoor = ResolveNative(HASH_CONTROL_CAR_DOOR);
+            auto fnGettingInCheck = ResolveNative(HASH_IS_CHAR_GETTING_IN_CAR);
+            bool pedEnteringThisCar = false;
+            if (fnGettingInCheck) {
+                if (contactPed && InvokeNativeRet<int>(fnGettingInCheck, 0, contactPed) != 0) {
+                    uint32_t uCar = 0;
+                    if (auto fnGetUsing = ResolveNative(HASH_GET_CAR_CHAR_IS_USING)) {
+                        InvokeNativeVoid(fnGetUsing, contactPed, &uCar);
+                        if (uCar == h) pedEnteringThisCar = true;
                     }
                 }
+                if (!pedEnteringThisCar) {
+                    for (const auto& [rpid, rp] : remotePeds_) {
+                        if (rp.nativeHandle && rp.targetState.vehicleId == it->first &&
+                            InvokeNativeRet<int>(fnGettingInCheck, 0, rp.nativeHandle) != 0) {
+                            pedEnteringThisCar = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (int d = 0; d < 6; ++d) {
                 if ((dmgDiff & (1u << d)) && (ts.doorDamagedMask & (1u << d)) && fnBreakDoor) {
                     InvokeNativeVoid(fnBreakDoor, h, static_cast<uint32_t>(d), uint32_t(0));
                 }
+                if (ts.doorDamagedMask & (1u << d)) continue;
+                if (pedEnteringThisCar && d < 4) continue;
+                float targetAngle = static_cast<float>(ts.doorAngle[d]) / 255.0f;
+                if ((ts.doorOpenMask & (1u << d)) && ts.doorAngle[d] == 0) targetAngle = 1.0f;
+                float curAngle = 0.0f;
+                if (fnGetDoorAngle) InvokeNativeVoid(fnGetDoorAngle, h, static_cast<uint32_t>(d), &curAngle);
+                if (!std::isfinite(curAngle)) curAngle = 0.0f;
+                bool wantOpen = (ts.doorOpenMask & (1u << d)) != 0 || targetAngle >= 0.06f;
+                bool angleChanged = std::abs(static_cast<int>(ts.doorAngle[d]) - static_cast<int>(vh.lastDoorAngle[d])) >= 12;
+                bool maskChanged = ((vh.lastDoorOpenMask ^ ts.doorOpenMask) & (1u << d)) != 0;
+                if (wantOpen) {
+                    if (targetAngle >= 0.88f) {
+                        if (maskChanged || curAngle < 0.78f) {
+                            if (fnOpenDoor) InvokeNativeVoid(fnOpenDoor, h, static_cast<uint32_t>(d));
+                        }
+                    } else if (fnCtrlDoor && (angleChanged || maskChanged || std::abs(curAngle - targetAngle) > 0.14f)) {
+                        InvokeNativeVoid(fnCtrlDoor, h, static_cast<uint32_t>(d), uint32_t(0), targetAngle);
+                    }
+                } else if (maskChanged || vh.lastDoorAngle[d] >= 16 || curAngle > 0.10f) {
+                    if (fnShutDoor) InvokeNativeVoid(fnShutDoor, h, static_cast<uint32_t>(d));
+                }
+                vh.lastDoorAngle[d] = ts.doorAngle[d];
             }
             vh.lastDoorOpenMask = ts.doorOpenMask;
             vh.lastDoorDamagedMask = ts.doorDamagedMask;
@@ -2089,6 +2237,61 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         } else if (rp.nativeHandle != 0) {
             uint64_t nowMs = UdpSocket::NowMs();
             float groundZ = rp.targetState.position.z - 1.0f;
+
+            // Attacker-side confirmed hit detection (eliminates "I hit on my screen, nothing on theirs")
+            if (contactPed && !(rp.targetState.moveFlags & PMF_DEAD) && rp.targetState.health > 0.0f) {
+                auto fnDmgByChar = ResolveNative(HASH_HAS_CHAR_DAMAGED_CHAR);
+                auto fnDmgByCar = ResolveNative(HASH_HAS_CHAR_DAMAGED_CAR);
+                auto fnDmgByWep = ResolveNative(HASH_HAS_CHAR_DAMAGED_WEP);
+                auto fnTouchVeh = ResolveNative(HASH_IS_CHAR_TOUCHING_VEH);
+                auto fnClrDmg = ResolveNative(HASH_CLEAR_LAST_DAMAGE_ENT);
+                auto fnClrWep = ResolveNative(HASH_CLEAR_LAST_WEP_DMG);
+
+                bool carHit = false;
+                uint32_t activeCar = (nowMs - lastDrivenCarMs_ <= 220 && vehExists(lastDrivenCarHandle_)) ? lastDrivenCarHandle_ : 0;
+                float carSpd = lastDrivenCarVel_.Length();
+                if (activeCar && carSpd > 1.8f && rp.targetState.vehicleId == INVALID_ENTITY_ID) {
+                    if ((fnDmgByCar && InvokeNativeRet<int>(fnDmgByCar, 0, rp.nativeHandle, activeCar) != 0) ||
+                        (fnTouchVeh && InvokeNativeRet<int>(fnTouchVeh, 0, rp.nativeHandle, activeCar) != 0)) {
+                        carHit = true;
+                    } else if (InvokeNativeRet<int>(ResolveNative(0x16B24E79), 0, rp.nativeHandle) != 0 &&
+                               !(rp.targetState.moveFlags & PMF_RAGDOLL)) {
+                        float rx = 0, ry = 0, rz = 0;
+                        if (fnGetCoords) InvokeNativeVoid(fnGetCoords, rp.nativeHandle, &rx, &ry, &rz);
+                        Vec3 rpos{rx, ry, rz};
+                        if ((rpos - cachedLocalVehState_.position).LengthSq() < 12.25f) {
+                            carHit = true;
+                        }
+                    }
+                }
+                if (carHit && nowMs - rp.lastHitSentMs >= 450) {
+                    rp.lastHitSentMs = nowMs;
+                    float invSpd = carSpd > 0.01f ? (1.0f / carSpd) : 0.0f;
+                    Vec3 dir{lastDrivenCarVel_.x * invSpd, lastDrivenCarVel_.y * invSpd, 0.0f};
+                    Vec3 imp{lastDrivenCarVel_.x * 0.55f + dir.x * 1.8f, lastDrivenCarVel_.y * 0.55f + dir.y * 1.8f, 3.2f};
+                    float dmg = static_cast<float>(std::clamp(int(carSpd * 2.2f), 8, 35));
+                    localImpacts_.push_back({it->first, 3, 0, dmg, imp});
+                    if (localImpacts_.size() > 32) localImpacts_.pop_front();
+                    if (fnClrDmg) InvokeNativeVoid(fnClrDmg, rp.nativeHandle);
+                } else {
+                    uint32_t lw = hasCachedLocalState_ ? cachedLocalState_.weaponHash : 0;
+                    bool hitByMe = (fnDmgByChar && InvokeNativeRet<int>(fnDmgByChar, 0, rp.nativeHandle, contactPed, uint32_t(0)) != 0);
+                    bool hitByWep = (!hitByMe && lw > 3 && fnDmgByWep && (cachedLocalState_.moveFlags & (PMF_FIRING | PMF_AIMING)) &&
+                                     InvokeNativeRet<int>(fnDmgByWep, 0, rp.nativeHandle, lw) != 0);
+                    if (hitByMe || hitByWep) {
+                        if (fnClrDmg) InvokeNativeVoid(fnClrDmg, rp.nativeHandle);
+                        if (fnClrWep) InvokeNativeVoid(fnClrWep, rp.nativeHandle);
+                        uint8_t hKind = (lw <= 3) ? 1 : 2;
+                        uint64_t cd = (hKind == 1) ? 280 : 85;
+                        if (nowMs - rp.lastHitSentMs >= cd) {
+                            rp.lastHitSentMs = nowMs;
+                            float dmg = (lw == 0) ? 12.f : (lw <= 3 ? 18.f : ((lw >= 10 && lw <= 11) || lw == 16 || lw == 17 ? 26.f : 16.f));
+                            localImpacts_.push_back({it->first, hKind, lw, dmg, {}});
+                            if (localImpacts_.size() > 32) localImpacts_.pop_front();
+                        }
+                    }
+                }
+            }
 
             bool strikeHit = IsStrike(rp.targetState) && FindClip(rp.targetState);
             bool meleeFallback = !strikeHit && ((rp.targetState.moveFlags & PMF_MELEE) != 0) && !rp.wasMeleeActive;
@@ -2588,6 +2791,21 @@ bool GTAIVAdapter::ConsumeLocalShot(Vec3& muzzle, Vec3& target, uint32_t& weapon
     target = shot.target;
     weaponHash = shot.weaponHash;
     return true;
+}
+
+bool GTAIVAdapter::ConsumeLocalImpact(LocalImpactReport& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (localImpacts_.empty()) return false;
+    out = localImpacts_.front();
+    localImpacts_.pop_front();
+    return true;
+}
+
+void GTAIVAdapter::PushIncomingImpact(uint16_t attackerId, float damage, uint32_t weaponHash, uint8_t hitKind, const Vec3& impulse) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (incomingImpacts_.size() < 32) {
+        incomingImpacts_.push_back({attackerId, hitKind, weaponHash, damage, impulse, UdpSocket::NowMs()});
+    }
 }
 
 bool GTAIVAdapter::ConsumeVehicleCreateRequest(VehicleStateSnapshot& vs, uint32_t& localCarHandle) {

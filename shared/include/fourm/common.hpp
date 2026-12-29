@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <cmath>
@@ -174,6 +175,7 @@ struct VehicleStateSnapshot {
     uint8_t colorExtra2 = 0;
     uint8_t doorOpenMask = 0;
     uint8_t doorDamagedMask = 0;
+    uint8_t doorAngle[6] = {0, 0, 0, 0, 0, 0};
     uint8_t tyreBurstMask = 0;
     uint8_t lockStatus = 0;
     uint16_t flags = VF_NONE;
@@ -205,6 +207,9 @@ inline VehicleStateSnapshot InterpolateVehicleState(const VehicleStateSnapshot& 
     out.steeringAngle = LerpF(a.steeringAngle, b.steeringAngle, alpha);
     out.throttle = LerpF(a.throttle, b.throttle, alpha);
     out.brake = LerpF(a.brake, b.brake, alpha);
+    for (int d = 0; d < 6; ++d) {
+        out.doorAngle[d] = static_cast<uint8_t>(std::clamp(LerpF(a.doorAngle[d], b.doorAngle[d], alpha), 0.f, 255.f));
+    }
     if (extrapSec > 0.0f && (b.flags & VF_DEAD) == 0) {
         out.position = out.position + out.velocity * extrapSec;
     }

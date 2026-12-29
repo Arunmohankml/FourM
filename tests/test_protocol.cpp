@@ -84,6 +84,8 @@ static void TestSerializerAndValidation() {
     vs.colorExtra2 = 12;
     vs.doorOpenMask = 0x05;
     vs.doorDamagedMask = 0x02;
+    vs.doorAngle[0] = 190;
+    vs.doorAngle[2] = 64;
     vs.tyreBurstMask = 0x11;
     vs.lockStatus = 7;
     vs.flags = VF_ENGINE_ON | VF_LIGHTS_ON | VF_SIREN_ON | VF_LOCKED;
@@ -97,6 +99,7 @@ static void TestSerializerAndValidation() {
     assert(vsOut.colorPrimary == 27 && vsOut.colorSecondary == 89);
     assert(vsOut.colorExtra1 == 3 && vsOut.colorExtra2 == 12);
     assert(vsOut.doorOpenMask == 0x05 && vsOut.doorDamagedMask == 0x02 && vsOut.tyreBurstMask == 0x11);
+    assert(vsOut.doorAngle[0] == 190 && vsOut.doorAngle[2] == 64 && vsOut.doorAngle[5] == 0);
     assert(vsOut.lockStatus == 7);
     assert(vsOut.flags == (VF_ENGINE_ON | VF_LIGHTS_ON | VF_SIREN_ON | VF_LOCKED));
     assert(std::abs(vsOut.engineHealth - 750.0f) < 0.001f);

@@ -152,6 +152,7 @@ private:
         }
     };
     std::unordered_map<uint32_t,VehicleCadence> carRates_;
+    std::unordered_map<uint32_t, uint64_t> lastImpactPairMs_;
     uint64_t sampleStart_ = 0, tickCount_ = 0, windowBytes_ = 0, windowSnapshots_ = 0;
     uint64_t lastSnapshotBroadcastMs_ = 0;
     uint64_t lastWorldSyncMs_ = 0;

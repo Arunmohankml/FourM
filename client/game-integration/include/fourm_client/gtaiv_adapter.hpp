@@ -70,6 +70,24 @@ public:
     void PushNotification(const std::string& text) override;
     void SetPlayerList(const std::vector<OverlayPlayerEntry>& list) override;
 
+    struct LocalImpactReport {
+        uint16_t victimId = 0;
+        uint8_t hitKind = 0; // 1=melee, 2=bullet, 3=vehicle
+        uint32_t weaponHash = 0;
+        float damage = 0.0f;
+        Vec3 impulse{};
+    };
+    struct RemoteImpactEvent {
+        uint16_t attackerId = 0;
+        uint8_t hitKind = 0;
+        uint32_t weaponHash = 0;
+        float damage = 0.0f;
+        Vec3 impulse{};
+        uint64_t receivedMs = 0;
+    };
+    bool ConsumeLocalImpact(LocalImpactReport& out);
+    void PushIncomingImpact(uint16_t attackerId, float damage, uint32_t weaponHash, uint8_t hitKind, const Vec3& impulse);
+
     // Overlay / Input state accessed from DX9 EndScene & WndProc hooks
     void RenderOverlay(void* d3dDevice);
     void OnDeviceLost();
@@ -130,6 +148,7 @@ private:
         uint64_t nextJumpTryMs = 0;
         bool meleeToggle = false;
         bool wasMeleeActive = false;
+        uint64_t lastHitSentMs = 0;
         uint32_t lastAmmo = 0;
         uint16_t lastClipAmmo = 0xffff;
         uint64_t nextRagdollMs = 0;
@@ -163,6 +182,7 @@ private:
         uint8_t lastColors[4] = {0, 0, 0, 0};
         uint8_t lastDoorOpenMask = 0;
         uint8_t lastDoorDamagedMask = 0;
+        uint8_t lastDoorAngle[6] = {0, 0, 0, 0, 0, 0};
         uint8_t lastTyreBurstMask = 0;
         uint8_t lastLockStatus = 0;
         uint16_t lastFlags = VF_NONE;
@@ -185,6 +205,12 @@ private:
     int pendingWeather_ = -1;
     int pendingHour_ = -1;
     int pendingMinute_ = -1;
+    int syncedWeather_ = -1;
+    int syncedHour_ = -1;
+    int syncedMinute_ = -1;
+    uint64_t nextWorldLockMs_ = 0;
+    uint64_t nextDensitySuppressMs_ = 0;
+    uint64_t nextDoorScanMs_ = 0;
 
     uintptr_t findNativeAddr_ = 0;
 
@@ -198,6 +224,14 @@ private:
 
     std::mutex mutex_;
     uint64_t lastLocalContactMs_ = 0;
+    uint64_t lastLocalHpDropMs_ = 0;
+    uint64_t lastBulletImpactMs_ = 0;
+    int lastObservedLocalHp_ = 100;
+    uint32_t lastDrivenCarHandle_ = 0;
+    Vec3 lastDrivenCarVel_{};
+    uint64_t lastDrivenCarMs_ = 0;
+    std::deque<LocalImpactReport> localImpacts_;
+    std::deque<RemoteImpactEvent> incomingImpacts_;
     std::unordered_map<uint16_t, RemotePedHandle> remotePeds_;
     std::unordered_map<uint32_t, NetworkVehHandle> vehicles_;
     std::vector<PendingShot> pendingShots_;

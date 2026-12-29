@@ -38,7 +38,7 @@ end)
 RegisterNetEvent('world:in')
 AddEventHandler('world:in',function(id,kind,model,driver,x,y,z,h,speed,epoch,owner,ragdoll)
     if not exists[kind] then return end
-    local e=pool[id] or {kind=kind,model=model,driver=driver}
+    local e=pool[id] or {id=id,kind=kind,model=model,driver=driver}
     if e.epoch and epoch<e.epoch then return end
     e.x,e.y,e.z,e.h,e.speed=x+0.0,y+0.0,z+0.0,h+0.0,speed+0.0
     e.epoch,e.owner,e.time,e.ragdoll=epoch,owner,GetGameTimer(),ragdoll==true
@@ -67,12 +67,18 @@ local function spawn(e,now)
     else
         e.handle=CreateCar(e.model,e.x,e.y,e.z,true)
         if e.handle and DoesVehicleExist(e.handle) then
+            if ChangeCarColour then ChangeCarColour(e.handle,(e.id*17)%128,(e.id*31+3)%128) end
             e.ped=CreateCharInsideCar(e.handle,4,e.driver,0)
         end
     end
     if not e.handle or not exists[e.kind](e.handle) or
         (e.kind=='traffic' and (not e.ped or not DoesCharExist(e.ped))) then
         release(e) e.retry=now+1000 return
+    end
+    if e.kind=='ped' and SetCharAsMissionChar then SetCharAsMissionChar(e.handle)
+    elseif e.kind=='traffic' then
+        if SetCarAsMissionCar then SetCarAsMissionCar(e.handle) end
+        if SetCharAsMissionChar and e.ped then SetCharAsMissionChar(e.ped) end
     end
     MarkModelAsNoLongerNeeded(e.model)
     if e.kind=='traffic' then MarkModelAsNoLongerNeeded(e.driver) end
@@ -84,6 +90,13 @@ local function update(id,e,now)
     local a=e.handle
     if not a then return end
     local car=e.kind=='traffic'
+    if car and GetDriverOfCar then
+        local drv=GetDriverOfCar(a)
+        if drv and drv~=0 and drv~=e.ped then
+            if e.owner then TriggerServerEvent('world:hijacked',id,e.epoch) end
+            return
+        end
+    end
     if e.applied~=e.epoch then
         e.applied=e.epoch
         if e.kind=='prop' then

@@ -230,6 +230,20 @@ void ClientNetwork::Tick() {
         }
     }
 
+    // Emit confirmed attacker-side impacts (car ram / melee / bullet)
+    {
+        GTAIVAdapter::LocalImpactReport imp{};
+        while (adapter_.ConsumeLocalImpact(imp)) {
+            ByteWriter dw;
+            dw.WriteU16(imp.victimId);
+            dw.WriteF32(imp.damage);
+            dw.WriteU32(imp.weaponHash);
+            dw.WriteU8(imp.hitKind);
+            dw.WriteVec3(imp.impulse);
+            SendReliable(PacketType::PlayerDamage, dw.Data());
+        }
+    }
+
     // Register local entered street vehicles on server
     {
         VehicleStateSnapshot vs{};
@@ -639,6 +653,21 @@ void ClientNetwork::ProcessIncoming(uint64_t nowMs) {
             uint32_t weapon = r.ReadU32();
             if (r.Ok() && shooterId != localPlayerId_) {
                 adapter_.FireRemoteWeaponShot(shooterId, muzzle, target, weapon);
+            }
+        } else if (type == PacketType::PlayerDamage) {
+            uint16_t attackerId = r.ReadU16();
+            float damage = r.ReadF32();
+            uint32_t weapon = r.ReadU32();
+            uint8_t hitKind = 0;
+            Vec3 impulse{};
+            if (r.Remaining() >= 13) {
+                hitKind = r.ReadU8();
+                impulse = r.ReadVec3();
+            }
+            if (r.Ok() && attackerId != localPlayerId_ && hitKind >= 1 && hitKind <= 3 &&
+                std::isfinite(damage) && damage > 0.0f &&
+                std::isfinite(impulse.x) && std::isfinite(impulse.y) && std::isfinite(impulse.z)) {
+                adapter_.PushIncomingImpact(attackerId, damage, weapon, hitKind, impulse);
             }
         } else if (type == PacketType::Disconnect) {
             std::string reason = r.ReadString(128);

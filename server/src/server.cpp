@@ -250,8 +250,8 @@ void Server::Tick() {
             ByteWriter canonical;
             canonical.WriteVehicleState(st);
             auto due = carRates_[vid].Due(nowMs, canonical.Data(),
-                (uint64_t(st.ownerPlayerId)<<32) | (uint64_t(st.tyreBurstMask)<<24) |
-                (uint64_t(st.doorDamagedMask)<<16) | st.flags);
+                (uint64_t(st.doorOpenMask)<<40) | (uint64_t(st.ownerPlayerId)<<32) |
+                (uint64_t(st.tyreBurstMask)<<24) | (uint64_t(st.doorDamagedMask)<<16) | st.flags);
             if (!due) continue;
             ByteWriter w;
             w.WriteVehicleState(veh);
@@ -720,11 +720,24 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 dst.colorExtra2 = vs.colorExtra2;
                 dst.doorOpenMask = vs.doorOpenMask;
                 dst.doorDamagedMask = vs.doorDamagedMask;
+                std::memcpy(dst.doorAngle, vs.doorAngle, sizeof(dst.doorAngle));
                 dst.tyreBurstMask = vs.tyreBurstMask;
                 dst.lockStatus = vs.lockStatus;
                 dst.flags = vs.flags;
                 dst.timestampMs = carRates_[vs.entityId].Stamp(dst.timestampMs, vs.timestampMs,
                                                                static_cast<uint32_t>(nowMs));
+            } else if (dst.ownerPlayerId == INVALID_PLAYER_ID) {
+                auto pit = players_.find(senderId);
+                if (pit != players_.end() && (pit->second.state.position - dst.position).LengthSq() < 49.0f) {
+                    if (dst.doorOpenMask != vs.doorOpenMask || dst.doorDamagedMask != vs.doorDamagedMask ||
+                        std::memcmp(dst.doorAngle, vs.doorAngle, sizeof(dst.doorAngle)) != 0) {
+                        dst.doorOpenMask = vs.doorOpenMask;
+                        dst.doorDamagedMask = vs.doorDamagedMask;
+                        std::memcpy(dst.doorAngle, vs.doorAngle, sizeof(dst.doorAngle));
+                        dst.timestampMs = carRates_[vs.entityId].Stamp(dst.timestampMs, vs.timestampMs,
+                                                                       static_cast<uint32_t>(nowMs));
+                    }
+                }
             }
         }
         return;
@@ -864,10 +877,46 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         float damage = r.ReadF32();
         uint32_t weaponHash = r.ReadU32();
         if (!r.Ok() || !std::isfinite(damage) || damage < 0.0f || damage > 1000.0f) return;
+        uint8_t hitKind = 0; // 1=melee, 2=bullet, 3=vehicle
+        Vec3 impulse{};
+        if (r.Remaining() >= 13) {
+            hitKind = r.ReadU8();
+            impulse = r.ReadVec3();
+            if (!r.Ok() || !IsFiniteVec3(impulse) || impulse.LengthSq() > 400.0f * 400.0f) return;
+        }
 
         // Client reports are hints only. Never apply or broadcast arbitrary health deltas.
         nlohmann::json dmgArgs = nlohmann::json::array({senderId, victimId, damage, weaponHash});
         resources_.DispatchServerEvent("playerDamageReport", senderId, dmgArgs.dump());
+
+        if (hitKind >= 1 && hitKind <= 3 && damage > 0.0f && damage <= 60.0f && senderId != victimId) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto sIt = players_.find(senderId);
+            auto vIt = players_.find(victimId);
+            if (sIt != players_.end() && vIt != players_.end()) {
+                const auto& sp = sIt->second;
+                const auto& vp = vIt->second;
+                if (sp.spawned && vp.spawned &&
+                    sp.state.health > 0.0f && !(sp.state.moveFlags & PMF_DEAD) &&
+                    vp.state.health > 0.0f && !(vp.state.moveFlags & PMF_DEAD)) {
+                    float maxDist = (hitKind == 1) ? 6.5f : (hitKind == 3 ? 16.0f : 220.0f);
+                    float dSq = (sp.state.position - vp.state.position).LengthSq();
+                    uint32_t pairKey = (static_cast<uint32_t>(senderId) << 16) | victimId;
+                    uint64_t minGapMs = (hitKind == 2) ? 60 : 220;
+                    auto lastIt = lastImpactPairMs_.find(pairKey);
+                    if (dSq <= maxDist * maxDist && (lastIt == lastImpactPairMs_.end() || nowMs - lastIt->second >= minGapMs)) {
+                        lastImpactPairMs_[pairKey] = nowMs;
+                        ByteWriter fw;
+                        fw.WriteU16(senderId);
+                        fw.WriteF32(damage);
+                        fw.WriteU32(weaponHash);
+                        fw.WriteU8(hitKind);
+                        fw.WriteVec3(impulse);
+                        SendReliableTo(vIt->second, PacketType::PlayerDamage, fw.Data());
+                    }
+                }
+            }
+        }
         return;
     }
 

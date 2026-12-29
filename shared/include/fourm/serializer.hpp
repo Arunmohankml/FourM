@@ -95,6 +95,14 @@ public:
         WriteU8(st.tyreBurstMask);
         WriteU8(st.lockStatus);
         WriteU16(st.flags);
+        bool hasDoorAngle = false;
+        for (int d = 0; d < 6; ++d) {
+            if (st.doorAngle[d] != 0) { hasDoorAngle = true; break; }
+        }
+        if (hasDoorAngle) {
+            WriteU32(0x31524456); // VDR1 continuous vehicle door angle ratios
+            for (int d = 0; d < 6; ++d) WriteU8(st.doorAngle[d]);
+        }
     }
 
     const std::vector<uint8_t>& Data() const { return buf_; }
@@ -244,6 +252,14 @@ public:
         st.tyreBurstMask = ReadU8();
         st.lockStatus = ReadU8();
         st.flags = ReadU16();
+        if (Remaining() >= 10) {
+            uint32_t marker = 0;
+            std::memcpy(&marker, data_ + pos_, 4);
+            if (marker == 0x31524456) {
+                ReadU32();
+                for (int d = 0; d < 6; ++d) st.doorAngle[d] = ReadU8();
+            }
+        }
         return st;
     }
 
