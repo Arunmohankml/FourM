@@ -504,7 +504,10 @@ bool __stdcall Hooked_IsEpisodeAvailable(int episode) {
 }
 
 static uintptr_t g_renderPhaseCont = 0;
+static uintptr_t g_renderPhaseSkip = 0;
 static uintptr_t g_addrMenuActive2 = 0;
+static uintptr_t g_addrMenuPageId  = 0;
+static uintptr_t g_menuBgCont      = 0;
 
 static void __declspec(naked) Hooked_RenderPhaseMenuCheck() {
     __asm {
@@ -512,9 +515,36 @@ static void __declspec(naked) Hooked_RenderPhaseMenuCheck() {
         mov eax, g_addrMenuActive2
         cmp byte ptr [eax], 0
         je  do_render_world
+        mov eax, g_addrMenuPageId
+        mov eax, dword ptr [eax]
+        cmp eax, 0x31
+        je  skip_render_world
+        cmp eax, 0x3E
+        je  skip_render_world
     do_render_world:
         pop eax
         jmp dword ptr [g_renderPhaseCont]
+    skip_render_world:
+        pop eax
+        jmp dword ptr [g_renderPhaseSkip]
+    }
+}
+
+static void __declspec(naked) Hooked_MenuBgAlphaPush() {
+    __asm {
+        push 0x48
+        push eax
+        mov eax, g_addrMenuPageId
+        mov eax, dword ptr [eax]
+        cmp eax, 0x31
+        je  map_opaque
+        cmp eax, 0x3E
+        jne menu_alpha_done
+    map_opaque:
+        mov dword ptr [esp + 4], 0xFF
+    menu_alpha_done:
+        pop eax
+        jmp dword ptr [g_menuBgCont]
     }
 }
 
@@ -1247,7 +1277,21 @@ void GTAIVAdapter::ApplyEarlyPatches() {
             VirtualProtect(p, 1, oldProt, &oldProt);
         }
     };
-    patchPushAlpha(0x00393A28, 0x48); // Fullscreen menu background sprite [0x010C7500]
+    // Dynamic alpha push at 0x00393A26: opaque (0xFF) on Map (0x31/0x3E), translucent dark (0x48) on Settings/menus
+    g_addrMenuPageId = base + 0x00CC7854;
+    g_menuBgCont = base + 0x00393A2B;
+    auto* pBgPush = reinterpret_cast<uint8_t*>(base + 0x00393A26);
+    if (pBgPush[0] == 0x68 && pBgPush[1] == 0xFF && pBgPush[2] == 0x00 &&
+        pBgPush[3] == 0x00 && pBgPush[4] == 0x00 &&
+        VirtualProtect(pBgPush, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        intptr_t relBg = reinterpret_cast<intptr_t>(&Hooked_MenuBgAlphaPush) -
+                         (reinterpret_cast<intptr_t>(pBgPush) + 5);
+        pBgPush[0] = 0xE9;
+        std::memcpy(pBgPush + 1, &relBg, 4);
+        VirtualProtect(pBgPush, 5, oldProt, &oldProt);
+    } else {
+        patchPushAlpha(0x00393A28, 0x48); // Fullscreen menu background sprite [0x010C7500]
+    }
     patchPushAlpha(0x0039387A, 0x78); // Menu bar/panel sprite [0x010C74EC]
     patchPushAlpha(0x0039388D, 0x78);
     patchPushAlpha(0x00393981, 0x78);
@@ -1343,7 +1387,9 @@ bool GTAIVAdapter::InstallHooks() {
             if (pRpCheck[0] == 0x80 && pRpCheck[1] == 0x3D && pRpCheck[7] == 0x0F && pRpCheck[8] == 0x85 &&
                 VirtualProtect(pRpCheck, 13, PAGE_EXECUTE_READWRITE, &rpProt)) {
                 g_addrMenuActive2 = baseAddr_ + 0x00CC7F6F;
+                g_addrMenuPageId  = baseAddr_ + 0x00CC7854;
                 g_renderPhaseCont = baseAddr_ + 0x0063B4B9;
+                g_renderPhaseSkip = baseAddr_ + 0x0063B753;
                 intptr_t rel = reinterpret_cast<intptr_t>(&Hooked_RenderPhaseMenuCheck) -
                                (reinterpret_cast<intptr_t>(pRpCheck) + 5);
                 pRpCheck[0] = 0xE9;
@@ -3455,7 +3501,10 @@ void GTAIVAdapter::OnGameTick() {
         }
         if (natMenu) {
             uint32_t pageId = *reinterpret_cast<const volatile uint32_t*>(g_gtaBase + 0xCC7854);
-            if (pageId != 0x31) { // Non-Map menu pages (Pause / Settings / Audio / Display / Controls)
+            if (pageId == 0x31 || pageId == 0x3E) { // Map page: keep native opaque 2D map rendering
+                *reinterpret_cast<volatile uint8_t*>(g_gtaBase + 0xB0C00F) = 0xFF;
+                *reinterpret_cast<volatile uint8_t*>(g_gtaBase + 0xDDE46E) = 0xFF;
+            } else { // Non-Map menu pages (Pause / Settings / Audio / Display / Controls)
                 *reinterpret_cast<volatile uint8_t*>(g_gtaBase + 0xB0C00F) = 0x48;
                 auto* sprAlpha = reinterpret_cast<volatile uint8_t*>(g_gtaBase + 0xDDE46E);
                 if (*sprAlpha > 0x48) *sprAlpha = 0x48;
