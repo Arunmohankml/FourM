@@ -161,7 +161,10 @@ private:
         uint64_t nextRagdollMs = 0;
         uint64_t ragdollEndedMs = 0;
         uint64_t nextIdleClearMs = 0;
+        uint64_t nextTurnTaskMs = 0;
+        float turnTargetHeading = 0.0f;
         bool wasRagdoll = false;
+        bool wasTurning = false;
         Vec3 lastAim{};
         bool pendingDelete = false;
         bool wasMoving = false;

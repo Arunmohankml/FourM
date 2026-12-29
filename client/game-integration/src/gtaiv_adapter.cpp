@@ -725,6 +725,8 @@ constexpr uint32_t HASH_CLEAR_CHAR_TASKS_IMM    = 0x3C116620;
 constexpr uint32_t HASH_CLEAR_CHAR_SEC_TASK     = 0x7FC96DD5;
 constexpr uint32_t HASH_IS_CHAR_GETTING_UP      = 0x4A906237;
 constexpr uint32_t HASH_GET_CHAR_SPEED          = 0x3E156AFC;
+constexpr uint32_t HASH_SET_CHAR_DESIRED_HEAD   = 0x6EF64079;
+constexpr uint32_t HASH_TASK_ACHIEVE_HEADING    = 0x6D6A1261;
 constexpr uint32_t HASH_GET_OFFSET_WORLD_COORDS = 0x737F24F9;
 constexpr uint32_t HASH_TASK_COMBAT             = 0x1F157FD3;
 // Additional verified GTA IV 1.0.7.0 native hashes (Four-MP / IVMultiplayer)
@@ -2719,6 +2721,9 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
     auto fnClearSecTask = ResolveNative(HASH_CLEAR_CHAR_SEC_TASK);
     auto fnIsGettingUp = ResolveNative(HASH_IS_CHAR_GETTING_UP);
     auto fnGetCharSpeed = ResolveNative(HASH_GET_CHAR_SPEED);
+    auto fnGetPedHeading = ResolveNative(HASH_GET_CHAR_HEADING);
+    auto fnSetDesiredHeading = ResolveNative(HASH_SET_CHAR_DESIRED_HEAD);
+    auto fnTaskAchieveHeading = ResolveNative(HASH_TASK_ACHIEVE_HEADING);
     auto fnDefVar = ResolveNative(HASH_SET_CHAR_VARIATION_DEF);
     auto fnFakeName = ResolveNative(HASH_GIVE_PED_FAKE_NAME);
     auto fnAddBlip = ResolveNative(HASH_ADD_BLIP_FOR_CHAR);
@@ -3241,16 +3246,26 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (senderIdle && fnGetCharSpeed) {
                     InvokeNativeVoid(fnGetCharSpeed, rp.nativeHandle, reinterpret_cast<uint32_t>(&remoteSpeed));
                 }
+                float curH = rp.targetState.heading;
+                if (fnGetPedHeading) {
+                    InvokeNativeVoid(fnGetPedHeading, rp.nativeHandle, &curH);
+                }
+                float hDelta = std::remainder(rp.targetState.heading - curH, 360.0f);
+                float hDiff = std::abs(hDelta);
+                bool turningInPlace = senderIdle && !command.stop && !rp.wasMoving &&
+                                      ((rp.wasTurning && hDiff > 6.0f) || hDiff > 10.0f);
                 if (!clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
                     !ragdoll && command.move && fnGoStraight) {
+                    rp.wasTurning = false;
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
                                      groundZ,command.mode,uint32_t(900));
-                } else if (senderIdle && (command.stop || rp.wasMoving || remoteSpeed > 0.16f ||
-                                          (rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs < 1500 && nowMs >= rp.nextIdleClearMs))) {
+                } else if (senderIdle && !turningInPlace &&
+                           (command.stop || rp.wasMoving || remoteSpeed > 0.16f ||
+                            (rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs < 1500 && nowMs >= rp.nextIdleClearMs))) {
                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                     rp.nextIdleClearMs = nowMs + 160;
-                } else if (!clip && !meleePlaying && !pedInAirNow && !pedJumpAnimNow && command.stop &&
+                } else if (!clip && !meleePlaying && !pedInAirNow && !pedJumpAnimNow && !turningInPlace && command.stop &&
                            !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
@@ -3265,7 +3280,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 bool jumpLaunching = command.jump || (pedJumpAnimNow && !pedInAirNow) ||
                                      (rp.drive.lastJump > 0 && nowMs - rp.drive.lastJump < 240 && command.velocity.z <= 0.25f);
                 if (senderIdle) {
-                    if (command.stop || remoteSpeed > 0.16f) {
+                    if (command.stop || (!turningInPlace && remoteSpeed > 0.16f)) {
                         InvokeNativeVoid(fnSetCharVel, rp.nativeHandle, 0.0f, 0.0f, std::min(0.0f, command.velocity.z));
                     }
                     if (!command.snap && dist > 0.16f && dist < 5.0f && fnSetCharCoordsNoOff) {
@@ -3280,14 +3295,33 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     InvokeNativeVoid(fnSetCharVel,rp.nativeHandle,v.x,v.y,v.z);
                 }
                 if (!ragdoll) {
-                    float curH = rp.targetState.heading;
-                    if (auto fnGetPedHeading = ResolveNative(HASH_GET_CHAR_HEADING)) {
-                        InvokeNativeVoid(fnGetPedHeading, rp.nativeHandle, &curH);
+                    if (fnSetDesiredHeading) {
+                        InvokeNativeVoid(fnSetDesiredHeading, rp.nativeHandle, rp.targetState.heading);
                     }
-                    float hDiff = std::abs(std::fmod(rp.targetState.heading - curH + 540.0f, 360.0f) - 180.0f);
-                    if (!rp.wasMoving || hDiff > 18.0f) {
-                        InvokeNativeVoid(fnSetCharHeading,rp.nativeHandle,rp.targetState.heading);
+                    bool canTurnTask = senderIdle && !command.stop && !rp.wasMoving && fnTaskAchieveHeading != nullptr;
+                    if (canTurnTask && hDiff > 10.0f) {
+                        float turnGoalDiff = std::abs(std::remainder(rp.targetState.heading - rp.turnTargetHeading, 360.0f));
+                        if (!rp.wasTurning || (turnGoalDiff > 14.0f && nowMs >= rp.nextTurnTaskMs) ||
+                            nowMs >= rp.nextTurnTaskMs + 600) {
+                            InvokeNativeVoid(fnTaskAchieveHeading, rp.nativeHandle, rp.targetState.heading);
+                            rp.wasTurning = true;
+                            rp.turnTargetHeading = rp.targetState.heading;
+                            rp.nextTurnTaskMs = nowMs + 320;
+                        }
+                    } else {
+                        if (rp.wasTurning && (!canTurnTask || hDiff <= 6.0f)) {
+                            rp.wasTurning = false;
+                        }
+                        if (hDiff > 2.5f && fnSetCharHeading) {
+                            float maxStep = rp.wasMoving ? 10.0f
+                                          : (clip || (rp.targetState.moveFlags & PMF_AIMING) ? 14.0f : 6.0f);
+                            float step = std::clamp(hDelta * 0.28f, -maxStep, maxStep);
+                            float smoothH = std::fmod(curH + step + 360.0f, 360.0f);
+                            InvokeNativeVoid(fnSetCharHeading, rp.nativeHandle, smoothH);
+                        }
                     }
+                } else {
+                    rp.wasTurning = false;
                 }
             }
             // A reliable shot is the sole firing trigger. Snapshot flags never
