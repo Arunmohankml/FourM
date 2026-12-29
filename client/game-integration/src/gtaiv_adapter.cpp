@@ -1944,10 +1944,26 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (hp <= 0 || (fnIsDead && InvokeNativeRet<int>(fnIsDead, 0, ped) != 0)) {
                     snap.moveFlags |= PMF_DEAD;
                 }
-                if (fnInAir && InvokeNativeRet<int>(fnInAir, 0, ped) != 0) {
-                    snap.moveFlags |= snap.velocity.z < -.3f ? PMF_FALLING : PMF_JUMPING;
+                const bool localInAir = (fnInAir && InvokeNativeRet<int>(fnInAir, 0, ped) != 0);
+                if (localInAir) {
+                    if (!prevLocalInAir_) {
+                        localJumpDescending_ = (snap.velocity.z < -0.25f);
+                    } else if (snap.velocity.z < -0.25f) {
+                        localJumpDescending_ = true;
+                    }
+                    snap.moveFlags |= localJumpDescending_ ? PMF_FALLING : PMF_JUMPING;
                     localJumpPressedUntilMs_ = 0;
-                    localJumpCooldownUntilMs_ = nowMs + 450;
+                    localJumpCooldownUntilMs_ = nowMs + 750;
+                    prevLocalInAir_ = true;
+                } else {
+                    if (prevLocalInAir_) {
+                        localGroundedAtMs_ = nowMs;
+                        localJumpDescending_ = false;
+                        if (localJumpCooldownUntilMs_ < nowMs + 280) {
+                            localJumpCooldownUntilMs_ = nowMs + 280;
+                        }
+                    }
+                    prevLocalInAir_ = false;
                 }
                 if (fnDucking && InvokeNativeRet<int>(fnDucking, 0, ped) != 0) {
                     snap.moveFlags |= PMF_CROUCHING;
@@ -1969,12 +1985,14 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                                   !IsInputCaptured() && !nuiMouseActive_ && !scriptMenuActive_ && !menuOpen_;
                 if (!localInCarNow && !localDeadNow && !(snap.moveFlags & (PMF_RAGDOLL | PMF_SWIMMING))) {
                     bool spaceDown = capFgInput && ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
-                    if (spaceDown && !prevSpaceKey_ && nowMs >= localJumpCooldownUntilMs_) {
-                        localJumpPressedUntilMs_ = nowMs + 160;
-                        localJumpCooldownUntilMs_ = nowMs + 600;
+                    if (spaceDown && !prevSpaceKey_ && !localInAir &&
+                        (nowMs - localGroundedAtMs_ >= 280) && nowMs >= localJumpCooldownUntilMs_) {
+                        localJumpPressedUntilMs_ = nowMs + 140;
+                        localJumpCooldownUntilMs_ = nowMs + 800;
+                        localJumpDescending_ = false;
                     }
                     prevSpaceKey_ = spaceDown;
-                    if (nowMs < localJumpPressedUntilMs_ && !(snap.moveFlags & PMF_FALLING)) {
+                    if (nowMs < localJumpPressedUntilMs_ && !localInAir && !localJumpDescending_) {
                         snap.moveFlags |= PMF_JUMPING;
                     }
                     bool lmbDown = capFgInput && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
@@ -2010,7 +2028,8 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                 }
                 // A standing jump starts with a planted-feet animation before IS_CHAR_IN_AIR.
-                if (!(snap.moveFlags & (PMF_RAGDOLL | PMF_DEAD | PMF_SWIMMING | PMF_FALLING))) {
+                if (!localInAir && !localJumpDescending_ && (nowMs - localGroundedAtMs_ >= 280) &&
+                    !(snap.moveFlags & (PMF_RAGDOLL | PMF_DEAD | PMF_SWIMMING | PMF_FALLING))) {
                     const char* jgrp = weapon >= 10 ? "jump_rifle" : "jump_std";
                     if (InvokeNativeRet<int>(playing, 0, ped, jgrp, "jump_on_spot") ||
                         InvokeNativeRet<int>(playing, 0, ped, jgrp, "jump_takeoff_l") ||
@@ -3064,13 +3083,27 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 auto fnPedInAir = ResolveNative(HASH_IS_CHAR_IN_AIR);
                 bool pedInAirNow = (fnPedInAir && InvokeNativeRet<int>(fnPedInAir, 0, rp.nativeHandle) != 0);
-                if (command.jump && fnTaskJump && !pedInAirNow && nowMs >= rp.nextJumpTryMs) {
-                    if (rp.wasMoving && fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
-                    InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(1));
-                    rp.nextJumpTryMs = nowMs + 750;
+                auto fnPedPlayingAnim = ResolveNative(0x673E4CD2);
+                bool pedJumpAnimNow = false;
+                if (fnPedPlayingAnim) {
+                    const char* rjGrp = rp.targetState.weaponHash >= 10 ? "jump_rifle" : "jump_std";
+                    pedJumpAnimNow =
+                        InvokeNativeRet<int>(fnPedPlayingAnim, 0, rp.nativeHandle, rjGrp, "jump_on_spot") != 0 ||
+                        InvokeNativeRet<int>(fnPedPlayingAnim, 0, rp.nativeHandle, rjGrp, "jump_takeoff_l") != 0 ||
+                        InvokeNativeRet<int>(fnPedPlayingAnim, 0, rp.nativeHandle, rjGrp, "jump_takeoff_r") != 0 ||
+                        InvokeNativeRet<int>(fnPedPlayingAnim, 0, rp.nativeHandle, rjGrp, "jump_launch_l") != 0 ||
+                        InvokeNativeRet<int>(fnPedPlayingAnim, 0, rp.nativeHandle, rjGrp, "jump_launch_r") != 0;
+                }
+                if (command.jump && fnTaskJump && !pedInAirNow && !pedJumpAnimNow && nowMs >= rp.nextJumpTryMs) {
+                    float horizSpeed = std::hypot(rp.targetState.velocity.x, rp.targetState.velocity.y);
+                    bool runningJump = horizSpeed > 1.25f ||
+                                       (rp.targetState.moveFlags & (PMF_RUNNING | PMF_SPRINTING)) != 0;
+                    if ((!runningJump || rp.wasMoving) && fnClearTasks) {
+                        InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
+                    }
+                    InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(runningJump ? 1 : 0));
+                    rp.nextJumpTryMs = nowMs + 950;
                     rp.wasMoving = false;
-                } else if (pedInAirNow && fnTaskJump) {
-                    InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(0));
                 }
                 bool crouch = (rp.targetState.moveFlags & PMF_CROUCHING) != 0;
                 if (crouch != rp.wasCrouching) {
@@ -3155,19 +3188,22 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                 }
                 bool meleePlaying = (nowMs < rp.nextMeleeFallbackMs);
-                if (!clip && !meleePlaying && !command.jump && !command.airborne && command.move && fnGoStraight) {
+                if (!clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
+                    command.move && fnGoStraight) {
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
                                      groundZ,command.mode,uint32_t(900));
-                } else if (!clip && !meleePlaying && command.stop && !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
+                } else if (!clip && !meleePlaying && !pedInAirNow && !pedJumpAnimNow && command.stop &&
+                           !(rp.targetState.moveFlags & (PMF_AIMING | PMF_MELEE | PMF_FIRING))) {
                     InvokeNativeVoid(fnClearTasks,rp.nativeHandle);
                 }
                 if (!clip && std::abs(command.playback - rp.playback) > .045f) {
                     InvokeNativeVoid(fnMoveSpeed,rp.nativeHandle,command.playback);
                     rp.playback = command.playback;
                 }
-                rp.wasMoving = !command.jump && !command.airborne && command.mode != 0;
+                rp.wasMoving = !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow && command.mode != 0;
                 // Preserve the engine's foot placement and jump impulse; only correct velocity on drift or airborne arcs.
-                bool jumpLaunching = command.jump || (rp.drive.lastJump > 0 && nowMs - rp.drive.lastJump < 180 && command.velocity.z <= 0.25f);
+                bool jumpLaunching = command.jump || (pedJumpAnimNow && !pedInAirNow) ||
+                                     (rp.drive.lastJump > 0 && nowMs - rp.drive.lastJump < 240 && command.velocity.z <= 0.25f);
                 if (!ragdoll && !jumpLaunching && (command.airborne || command.snap || command.stop ||
                     dist > (rp.wasMoving ? .35f : .08f))) {
                     auto v = command.velocity;

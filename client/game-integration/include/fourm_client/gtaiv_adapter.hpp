@@ -341,6 +341,9 @@ private:
     bool prevSpaceKey_ = false;
     uint64_t localJumpPressedUntilMs_ = 0;
     uint64_t localJumpCooldownUntilMs_ = 0;
+    bool prevLocalInAir_ = false;
+    bool localJumpDescending_ = false;
+    uint64_t localGroundedAtMs_ = 0;
     bool prevMeleeLmb_ = false;
     uint64_t localMeleeEdgeUntilMs_ = 0;
 };
