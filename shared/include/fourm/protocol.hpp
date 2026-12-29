@@ -30,14 +30,24 @@ enum class PacketType : uint8_t {
     PlayerDamage     = 34,
     StateBatch       = 35,
     NetEventChunk    = 36,
+
+    // OneSync / RAGE:MP hybrid entity replication & event protocol
+    CloneCreate      = 40,
+    CloneSync        = 41,
+    CloneRemove      = 42,
+    GameEvent        = 43,
+    CloneBatch       = 44,
+    BaselineAck      = 45,
+    BaselineReq      = 46,
 };
 
 enum PacketFlags : uint8_t {
-    PF_NONE      = 0,
-    PF_RELIABLE  = 1 << 0,
-    PF_SEQUENCED = 1 << 1,
-    PF_BATCH = 1 << 3, // client can decode length-prefixed state records
-    PF_ORDERED = 1 << 2, // negotiated on handshake, distinct reliable sequence space
+    PF_NONE        = 0,
+    PF_RELIABLE    = 1 << 0,
+    PF_SEQUENCED   = 1 << 1,
+    PF_ORDERED     = 1 << 2, // negotiated on handshake, distinct reliable sequence space
+    PF_BATCH       = 1 << 3, // client can decode length-prefixed state records
+    PF_REPLICATION = 1 << 4, // client supports CloneCreate/CloneSync/CloneRemove/GameEvent
 };
 
 #pragma pack(push, 1)

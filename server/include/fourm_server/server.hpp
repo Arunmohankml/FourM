@@ -3,6 +3,7 @@
 
 #include "fourm/common.hpp"
 #include "fourm/protocol.hpp"
+#include "fourm/replication.hpp"
 #include "fourm/serializer.hpp"
 #include "fourm/udp_socket.hpp"
 #include "fourm_server/config.hpp"
@@ -33,6 +34,7 @@ struct ConnectedPlayer {
     uint64_t rateWindowStartMs = 0;
     int permissionLevel = 0;
     bool batches = false;
+    bool replication = false;
     std::vector<uint8_t> batch;
     bool spawned = false;
     bool dropping = false;
@@ -83,6 +85,7 @@ public:
     const std::string& GetResourcesRoot() const { return cfg_.resourcesDir; }
     const ServerConfig& Config() const { return cfg_; }
     uint16_t BoundPort() const { return cfg_.port; }
+    const ReplicationWorld& Replication() const { return repWorld_; }
 
 private:
     std::future<int> loginWork_;
@@ -155,10 +158,12 @@ private:
     std::unordered_map<uint32_t, uint64_t> lastImpactPairMs_;
     uint64_t sampleStart_ = 0, tickCount_ = 0, windowBytes_ = 0, windowSnapshots_ = 0;
     uint64_t lastSnapshotBroadcastMs_ = 0;
+    uint64_t lastRebalanceMs_ = 0;
     uint64_t lastWorldSyncMs_ = 0;
     uint64_t lastRetransmitMs_ = 0;
     uint64_t startTimeMs_ = 0, worldClockMs_ = 0;
     std::string mapname_ = "Liberty City";
+    ReplicationWorld repWorld_;
 };
 
 } // namespace fourm::server

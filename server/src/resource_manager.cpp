@@ -919,16 +919,21 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
 
     auto indexStreamEntry = [&](const std::string& relPath, const std::string& kind, const std::string& dataType) {
         if (relPath.find("..") != std::string::npos) return;
+        std::string normRel = relPath;
+        std::replace(normRel.begin(), normRel.end(), '\\', '/');
+        for (const auto& existing : m.streamedEntries) {
+            if (existing.relativePath == normRel) return;
+        }
         if (kind == "stream_file" || kind == "data_file") {
-            std::string ext = std::filesystem::path(relPath).extension().string();
+            std::string ext = std::filesystem::path(normRel).extension().string();
             for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (ext == ".img" || ext == ".rpf" || ext == ".wtd" || ext == ".wft" || ext == ".wdr" ||
+            if (ext == ".img" || ext == ".rpf" || ext == ".wdr" ||
                 ext == ".wdd" || ext == ".wbn" || ext == ".wbd" || ext == ".ide" || ext == ".dat" ||
                 ext == ".ipl" || ext == ".xml") {
-                return; // Skip heavy binary RAGE asset/map streaming; keep HTML/CSS/JS/UI assets
+                return; // Skip heavy map/archive/config binaries; stream custom .wft/.wtd models & UI assets
             }
         }
-        std::filesystem::path fp = resDir / relPath;
+        std::filesystem::path fp = resDir / normRel;
         std::ifstream bf(fp, std::ios::binary);
         if (!bf.is_open()) return;
         std::string bytes((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
@@ -937,11 +942,26 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
             h ^= c;
             h *= 1099511628211ULL;
         }
-        m.streamedEntries.push_back({relPath, kind, dataType, bytes.size(), h});
+        m.streamedEntries.push_back({normRel, kind, dataType, bytes.size(), h});
     };
     for (const auto& s : m.clientScripts) indexStreamEntry(s, "client_script", "");
     for (const auto& s : m.sharedScripts) indexStreamEntry(s, "shared_script", "");
     for (const auto& s : m.streamFiles) indexStreamEntry(s, "stream_file", "");
+    {
+        std::error_code ec;
+        std::filesystem::path streamDir = resDir / "stream";
+        if (std::filesystem::exists(streamDir, ec) && std::filesystem::is_directory(streamDir, ec)) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(streamDir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::string ext = entry.path().extension().string();
+                for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (ext == ".wft" || ext == ".wtd") {
+                    std::string rel = std::filesystem::relative(entry.path(), resDir, ec).generic_string();
+                    if (!ec && !rel.empty()) indexStreamEntry(rel, "stream_file", "");
+                }
+            }
+        }
+    }
     if (!m.uiPage.empty()) indexStreamEntry(m.uiPage, "ui_page", "");
     for (const auto& [dtype, path] : m.dataFiles) indexStreamEntry(path, "data_file", dtype);
 

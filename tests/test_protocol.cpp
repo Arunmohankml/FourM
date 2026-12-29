@@ -290,6 +290,11 @@ static void TestMotion() {
     VehicleStateSnapshot reverse{};
     reverse.velocity={0,-10,0};
     auto road=DriveVehicle(reverse,VehicleKind::Road,{0,0,.08f},.016f);
+    auto central = VehicleHitVelocity({10,0,0},{2,0,0});
+    auto left = VehicleHitVelocity({10,0,0},{2,1,0});
+    auto right = VehicleHitVelocity({10,0,0},{2,-1,0});
+    assert(left.y > 0 && right.y == -left.y && central.y == 0);
+    assert(central.x > left.x && VehicleHitVelocity({4,0,0},{}).z < central.z);
     assert(road.forwardSpeed<0 && !road.correct);
     assert(!DriveVehicle(reverse,VehicleKind::Boat,{0,0,.25f},.016f).correct);
     assert(DriveVehicle(reverse,VehicleKind::Aircraft,{0,0,.25f},.016f).correct);
@@ -669,6 +674,95 @@ static void TestImpairment() {
 }
 
 #include "fourm/model_requests.hpp"
+#include "fourm/replication.hpp"
+
+void TestReplicationArchitecture() {
+    using namespace fourm;
+
+    // 1. Sync-Tree dirty mask & incremental delta size check (door-only vehicle update)
+    VehicleStateSnapshot v1{}, v2{};
+    v1.entityId = 42;
+    v1.modelHash = 0x4B5C5320;
+    v1.ownerPlayerId = 1;
+    v1.position = {10.0f, 20.0f, 5.0f};
+    v1.health = 1000.0f;
+    v2 = v1;
+    v2.doorOpenMask = 0x05;
+    v2.doorAngle[0] = 180;
+
+    uint16_t vMask = ComputeVehicleDirtyMask(v1, v2);
+    assert(vMask == VSG_DOORS);
+
+    ByteWriter dw;
+    WriteVehicleDelta(dw, ReplicationWorld::VehicleNetId(42), 2, 1, vMask, v2);
+    assert(dw.Data().size() <= 32); // vs ~110 bytes full snapshot
+
+    VehicleStateSnapshot reconstructed = v1;
+    ByteReader dr(dw.Data().data(), dw.Data().size());
+    uint32_t outNid = 0, outVer = 0, outEpoch = 0;
+    uint16_t outMask = 0;
+    assert(ReadVehicleDelta(dr, outNid, outVer, outEpoch, outMask, reconstructed));
+    assert(dr.Remaining() == 0);
+    assert(outMask == VSG_DOORS && reconstructed.doorOpenMask == 0x05 && reconstructed.doorAngle[0] == 180);
+    assert(reconstructed.position.x == 10.0f && reconstructed.health == 1000.0f);
+
+    // 2. SpatialGrid + ReplicationWorld interest management, migration, and stale-owner rejection
+    ReplicationWorld rw;
+    rw.AddClient(1);
+    rw.AddClient(2);
+    rw.AddClient(3);
+
+    PlayerStateSnapshot p1{}, p2{}, p3{};
+    p1.playerId = 1; p1.position = {0.0f, 0.0f, 5.0f}; p1.health = 100.0f;
+    p2.playerId = 2; p2.position = {20.0f, 0.0f, 5.0f}; p2.health = 100.0f;
+    p3.playerId = 3; p3.position = {600.0f, 0.0f, 5.0f}; p3.health = 100.0f;
+    rw.UpsertPlayer(1, p1, 1000);
+    rw.UpsertPlayer(2, p2, 1000);
+    rw.UpsertPlayer(3, p3, 1000);
+
+    VehicleStateSnapshot car{};
+    car.entityId = 1;
+    car.ownerPlayerId = 1;
+    car.position = {5.0f, 0.0f, 5.0f};
+    rw.UpsertVehicle(1, car, 1000);
+
+    ReplicationWorld::SyncOutput out2{}, out3{};
+    rw.BuildClientSync(2, 1040, out2);
+    rw.BuildClientSync(3, 1040, out3);
+    assert(out2.reliableCreates.size() == 2); // player 1 + vehicle 1
+    assert(out3.reliableCreates.empty());    // player 3 is 600m away
+
+    // Stale client cannot overwrite entity owned by player 1
+    uint16_t badMask = 0;
+    VehicleStateSnapshot spoof = car;
+    spoof.position = {999.0f, 999.0f, 5.0f};
+    assert(!rw.ApplyVehicleUpdate(2, spoof, 1060, badMask));
+    assert(rw.Metrics().rejectedStaleUpdates == 1);
+
+    // Owner disconnect migrates vehicle to player 2 with bumped authorityEpoch
+    auto migrated = rw.HandlePlayerDisconnect(1, 1100);
+    assert(migrated.size() == 1);
+    const NetEntity* ne = rw.Find(ReplicationWorld::VehicleNetId(1));
+    assert(ne && ne->ownerPlayerId == 2 && ne->authorityEpoch > 1);
+
+    // GameEvent roundtrip
+    GameEventMessage ev{};
+    ev.eventType = GameEventType::DoorChange;
+    ev.netId = ReplicationWorld::VehicleNetId(1);
+    ev.sourcePlayerId = 2;
+    ev.authorityEpoch = ne->authorityEpoch;
+    ev.paramA = 0x05;
+    ByteWriter ew;
+    WriteGameEvent(ew, ev);
+    ByteReader er(ew.Data().data(), ew.Data().size());
+    GameEventMessage evOut{};
+    assert(ReadGameEvent(er, evOut) && er.Remaining() == 0);
+    assert(evOut.eventType == GameEventType::DoorChange && evOut.paramA == 0x05);
+
+    std::cout << "[Replication] SyncTree delta=" << dw.Data().size()
+              << "B, interest culling, stale-owner reject, migration epoch=" << ne->authorityEpoch << " PASS\n";
+}
+
 int main() {
     fourm::ModelRequests requests;
     unsigned calls = 0;
@@ -684,6 +778,7 @@ int main() {
     TestReliablePeerAndInterpolator();
     TestMotion();
     TestSchedulerCadence();
+    TestReplicationArchitecture();
     TestLuaLifetime();
     TestLiveServerTwoClients();
     std::cout << "All FOURM unit & protocol tests passed!\n";

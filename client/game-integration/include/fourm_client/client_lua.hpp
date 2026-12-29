@@ -50,6 +50,7 @@ public:
     uint16_t LocalPlayerId() const { return localPlayerId_; }
     const std::string& LocalPlayerName() const { return localPlayerName_; }
     const std::string& CurrentResource() const { return currentResource_; }
+    void RequireNextFrame() { frameSensitive_ = true; }
     void SetCurrentResource(const std::string& res) { currentResource_ = res; }
 
     void AddThread(lua_State* co, int ref);
@@ -80,7 +81,7 @@ private:
     uint64_t nextThreadWake_=0, profileSince_=0;
     struct LuaCost { uint64_t calls=0, micros=0, worst=0; };
     std::unordered_map<std::string,LuaCost> luaCosts_;
-    uint64_t lastTickMs_ = 0;
+    bool frameSensitive_ = false;
     struct EventHandler { int ref; std::string owner; };
     std::unordered_map<std::string, std::vector<EventHandler>> eventHandlers_;
     std::unordered_map<std::string, int> nuiCallbacks_;

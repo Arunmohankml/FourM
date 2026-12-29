@@ -227,44 +227,113 @@ void Server::Tick() {
     if (nowMs - lastSnapshotBroadcastMs_ >= 20) {
         lastSnapshotBroadcastMs_ = nowMs;
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& [srcId, srcPlayer] : players_) {
-            if (!srcPlayer.spawned) continue;
-            auto st = srcPlayer.state;
-            st.timestampMs = 0;
-            ByteWriter canonical;
-            canonical.WritePlayerState(st);
-            auto due = pedRates_[srcId].Due(nowMs, canonical.Data(),
-                (uint64_t(st.weaponHash)<<32) | (uint64_t(st.animNameHash & 65535)<<16) | st.moveFlags);
-            if (!due) continue;
-            ByteWriter w;
-            w.WritePlayerState(srcPlayer.state);
-            for (auto& [dstId, dstPlayer] : players_) {
-                if (dstId != srcId && (due & ((dstPlayer.state.position-st.position).LengthSq()>150.f*150.f ? 2 : 1))) {
-                    QueueState(dstPlayer, PacketType::PlayerState, w.Data());
+
+        // Periodically rebalance vehicle/ped/object authority on owner drift/timeout
+        if (nowMs - lastRebalanceMs_ >= 250) {
+            lastRebalanceMs_ = nowMs;
+            auto migrated = repWorld_.RebalanceAuthority(nowMs);
+            for (uint32_t nid : migrated) {
+                const NetEntity* ne = repWorld_.Find(nid);
+                if (!ne) continue;
+                if (ne->type == NetEntityType::Vehicle) {
+                    auto vit = vehicles_.find(ne->vehicle.entityId);
+                    if (vit != vehicles_.end()) {
+                        vit->second.ownerPlayerId = ne->ownerPlayerId;
+                        PublishOwner(vit->second);
+                    }
+                }
+                GameEventMessage ev{};
+                ev.eventType = GameEventType::AuthorityChange;
+                ev.netId = nid;
+                ev.sourcePlayerId = ne->ownerPlayerId;
+                ev.authorityEpoch = ne->authorityEpoch;
+                ByteWriter ew;
+                WriteGameEvent(ew, ev);
+                for (auto& [pid, p] : players_) {
+                    if (p.replication) SendReliableTo(p, PacketType::GameEvent, ew.Data());
                 }
             }
         }
-        for (const auto& [vid, veh] : vehicles_) {
-            auto st = veh;
-            st.timestampMs = 0;
-            ByteWriter canonical;
-            canonical.WriteVehicleState(st);
-            auto due = carRates_[vid].Due(nowMs, canonical.Data(),
-                (uint64_t(st.doorOpenMask)<<40) | (uint64_t(st.ownerPlayerId)<<32) |
-                (uint64_t(st.tyreBurstMask)<<24) | (uint64_t(st.doorDamagedMask)<<16) | st.flags);
-            if (!due) continue;
-            ByteWriter w;
-            w.WriteVehicleState(veh);
-            for (auto& [dstId, dstPlayer] : players_) {
-                if (dstPlayer.id != veh.ownerPlayerId && (due & ((dstPlayer.state.position-veh.position).LengthSq()>220.f*220.f ? 2 : 1))) {
-                    QueueState(dstPlayer, PacketType::VehicleState, w.Data());
+
+        // Legacy snapshot relay for non-replication peers (e.g. backwards-compatible clients/tests)
+        bool anyLegacy = false;
+        for (const auto& [pid, p] : players_) {
+            if (!p.replication) { anyLegacy = true; break; }
+        }
+        if (anyLegacy) {
+            for (const auto& [srcId, srcPlayer] : players_) {
+                if (!srcPlayer.spawned) continue;
+                auto st = srcPlayer.state;
+                st.timestampMs = 0;
+                ByteWriter canonical;
+                canonical.WritePlayerState(st);
+                auto due = pedRates_[srcId].Due(nowMs, canonical.Data(),
+                    (uint64_t(st.weaponHash)<<32) | (uint64_t(st.animNameHash & 65535)<<16) | st.moveFlags);
+                if (!due) continue;
+                ByteWriter w;
+                w.WritePlayerState(srcPlayer.state);
+                for (auto& [dstId, dstPlayer] : players_) {
+                    if (dstId != srcId && !dstPlayer.replication &&
+                        (due & ((dstPlayer.state.position-st.position).LengthSq()>150.f*150.f ? 2 : 1))) {
+                        QueueState(dstPlayer, PacketType::PlayerState, w.Data());
+                    }
                 }
             }
+            for (const auto& [vid, veh] : vehicles_) {
+                auto st = veh;
+                st.timestampMs = 0;
+                ByteWriter canonical;
+                canonical.WriteVehicleState(st);
+                auto due = carRates_[vid].Due(nowMs, canonical.Data(),
+                    (uint64_t(st.doorOpenMask)<<40) | (uint64_t(st.ownerPlayerId)<<32) |
+                    (uint64_t(st.tyreBurstMask)<<24) | (uint64_t(st.doorDamagedMask)<<16) | st.flags);
+                if (!due) continue;
+                ByteWriter w;
+                w.WriteVehicleState(veh);
+                for (auto& [dstId, dstPlayer] : players_) {
+                    if (dstPlayer.id != veh.ownerPlayerId && !dstPlayer.replication &&
+                        (due & ((dstPlayer.state.position-veh.position).LengthSq()>220.f*220.f ? 2 : 1))) {
+                        QueueState(dstPlayer, PacketType::VehicleState, w.Data());
+                    }
+                }
+            }
+            for (auto& [id, p] : players_) {
+                if (p.batch.empty()) continue;
+                SendUnreliableTo(p, PacketType::StateBatch, p.batch);
+                p.batch.clear();
+            }
         }
+
+        // OneSync-style spatial relevance + SyncTree incremental delta replication for PF_REPLICATION peers
+        ReplicationWorld::SyncOutput repOut;
+        std::vector<uint8_t> cloneBatch;
+        cloneBatch.reserve(MAX_PACKET_SIZE);
         for (auto& [id, p] : players_) {
-            if (p.batch.empty()) continue;
-            SendUnreliableTo(p, PacketType::StateBatch, p.batch);
-            p.batch.clear();
+            if (!p.replication || !p.spawned) continue;
+            repWorld_.BuildClientSync(id, nowMs, repOut);
+            for (const auto& c : repOut.reliableCreates) {
+                SendReliableTo(p, PacketType::CloneCreate, c);
+            }
+            for (const auto& r : repOut.reliableRemoves) {
+                SendReliableTo(p, PacketType::CloneRemove, r);
+            }
+            cloneBatch.clear();
+            for (const auto& d : repOut.deltaRecords) {
+                if (d.size() > 0xFFFF) continue;
+                if (sizeof(PacketHeader) + cloneBatch.size() + 2 + d.size() > MAX_PACKET_SIZE) {
+                    if (!cloneBatch.empty()) {
+                        SendUnreliableTo(p, PacketType::CloneBatch, cloneBatch);
+                        cloneBatch.clear();
+                    }
+                }
+                uint16_t len = static_cast<uint16_t>(d.size());
+                cloneBatch.push_back(static_cast<uint8_t>(len & 0xFF));
+                cloneBatch.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+                cloneBatch.insert(cloneBatch.end(), d.begin(), d.end());
+            }
+            if (!cloneBatch.empty()) {
+                SendUnreliableTo(p, PacketType::CloneBatch, cloneBatch);
+            }
         }
     }
 
@@ -287,8 +356,12 @@ void Server::Tick() {
     if (nowMs-sampleStart_>=5000) {
         std::lock_guard lock(mutex_);
         auto elapsed=nowMs-sampleStart_;
+        const auto& rm = repWorld_.Metrics();
         Logger::Log(LogLevel::Info,"Sync","tickHz="+std::to_string(tickCount_*1000/elapsed)+
             " players="+std::to_string(players_.size())+" vehicles="+std::to_string(vehicles_.size())+
+            " repEntities="+std::to_string(repWorld_.EntityCount())+
+            " repRatio="+std::to_string(static_cast<int>(rm.CompressionRatio()*100))+"%"+
+            " repCpuUs="+std::to_string(rm.lastTickCpuUs)+
             " snapshotPacketsPerSec="+std::to_string(windowSnapshots_*1000/elapsed)+
             " snapshotBytesPerSec="+std::to_string(windowBytes_*1000/elapsed));
         sampleStart_=nowMs;
@@ -401,6 +474,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 cp.spawned = false;
                 if ((hdr.flags & PF_ORDERED) && hdr.seq == 1) cp.peer.UseOrdered();
                 cp.batches = cp.peer.Ordered() && (hdr.flags & PF_BATCH);
+                cp.replication = cp.peer.Ordered() && (hdr.flags & PF_REPLICATION);
                 cp.peer.AcceptIncomingReliable(hdr.seq);
                 if (cfg_.adminPermissions.count(playerName)) cp.permissionLevel = cfg_.adminPermissions[playerName];
                 else if (cfg_.adminPermissions.count(ipOnly)) cp.permissionLevel = cfg_.adminPermissions[ipOnly];
@@ -412,6 +486,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
 
                 players_[assignedId] = cp;
                 endpointToId_[src] = assignedId;
+                if (cp.replication) repWorld_.AddClient(assignedId);
             }
         }
 
@@ -573,6 +648,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
             st.seatIndex = it->second.state.seatIndex;
             it->second.state = st;
             pName = it->second.name;
+            repWorld_.UpsertPlayer(senderId, st, nowMs);
 
             ByteWriter sw;
             sw.WritePlayerState(st);
@@ -617,6 +693,8 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 if (st.vehicleId == INVALID_ENTITY_ID) st.moveFlags &= ~PMF_IN_VEHICLE;
                 else st.moveFlags |= PMF_IN_VEHICLE;
                 it->second.state = st;
+                uint16_t dirty = PSG_NONE;
+                repWorld_.ApplyPlayerUpdate(senderId, st, nowMs, dirty);
             }
         }
         if (becameDead) {
@@ -644,6 +722,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
             creator.state.vehicleId = eid;
             creator.state.seatIndex = 0;
             vehicles_[eid] = vs;
+            repWorld_.UpsertVehicle(eid, vs, nowMs);
 
             ByteWriter vw;
             vw.WriteVehicleState(vs);
@@ -679,6 +758,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 }
                 carRates_.erase(vit->first);
                 vehicles_.erase(vit);
+                repWorld_.RemoveEntity(ReplicationWorld::VehicleNetId(vehId));
                 removed = true;
                 ByteWriter dw;
                 dw.WriteU32(vehId);
@@ -726,6 +806,8 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 dst.flags = vs.flags;
                 dst.timestampMs = carRates_[vs.entityId].Stamp(dst.timestampMs, vs.timestampMs,
                                                                static_cast<uint32_t>(nowMs));
+                uint16_t vdirty = VSG_NONE;
+                repWorld_.ApplyVehicleUpdate(senderId, dst, nowMs, vdirty);
             } else if (dst.ownerPlayerId == INVALID_PLAYER_ID) {
                 auto pit = players_.find(senderId);
                 if (pit != players_.end() && (pit->second.state.position - dst.position).LengthSq() < 49.0f) {
@@ -736,6 +818,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                         std::memcpy(dst.doorAngle, vs.doorAngle, sizeof(dst.doorAngle));
                         dst.timestampMs = carRates_[vs.entityId].Stamp(dst.timestampMs, vs.timestampMs,
                                                                        static_cast<uint32_t>(nowMs));
+                        repWorld_.UpsertVehicle(vs.entityId, dst, nowMs);
                     }
                 }
             }
@@ -772,6 +855,9 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
             w.WriteU32(vehId);
             w.WriteI8(seat);
             PublishOwner(vit->second);
+            repWorld_.UpsertPlayer(senderId, pit->second.state, nowMs);
+            repWorld_.UpsertVehicle(vehId, vit->second, nowMs);
+            repWorld_.TransferAuthority(ReplicationWorld::VehicleNetId(vehId), vit->second.ownerPlayerId, nowMs);
             for (auto& [oid, op] : players_) {
                 if (oid != senderId) SendReliableTo(op, PacketType::PlayerEnterVeh, w.Data());
             }
@@ -789,8 +875,13 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
             if (pit != players_.end()) {
                 vehId = pit->second.state.vehicleId;
                 ReleaseSeat(pit->second);
+                repWorld_.UpsertPlayer(senderId, pit->second.state, nowMs);
                 auto vit = vehicles_.find(vehId);
-                if (vit != vehicles_.end()) newOwner = vit->second.ownerPlayerId;
+                if (vit != vehicles_.end()) {
+                    newOwner = vit->second.ownerPlayerId;
+                    repWorld_.UpsertVehicle(vehId, vit->second, nowMs);
+                    repWorld_.TransferAuthority(ReplicationWorld::VehicleNetId(vehId), newOwner, nowMs);
+                }
                 ByteWriter w;
                 w.WriteU16(senderId);
                 w.WriteU32(vehId);
@@ -930,6 +1021,58 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         resources_.DispatchServerEvent(eventName, senderId, jsonArgs);
         return;
     }
+
+    if (type == PacketType::GameEvent) {
+        ByteReader r(payload, payloadLen);
+        GameEventMessage ev{};
+        if (!ReadGameEvent(r, ev) || r.Remaining() != 0) return;
+        ev.sourcePlayerId = senderId;
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Validate authority for entity-scoped events
+        if (ev.netId != INVALID_ENTITY_ID) {
+            const NetEntity* ent = repWorld_.Find(ev.netId);
+            if (ent && ent->type != NetEntityType::Player && ent->ownerPlayerId != senderId) {
+                ++repWorld_.MutableMetrics().rejectedStaleUpdates;
+                return;
+            }
+            if (ent) ev.authorityEpoch = ent->authorityEpoch;
+        }
+        ++repWorld_.MutableMetrics().eventsSent;
+        ByteWriter ew;
+        WriteGameEvent(ew, ev);
+        auto srcIt = players_.find(senderId);
+        const Vec3 srcPos = (srcIt != players_.end()) ? srcIt->second.state.position : Vec3{};
+        for (auto& [oid, op] : players_) {
+            if (oid == senderId || !op.replication) continue;
+            if (srcIt == players_.end() || (op.state.position - srcPos).LengthSq() <= 290.0f * 290.0f) {
+                SendReliableTo(op, PacketType::GameEvent, ew.Data());
+            }
+        }
+        return;
+    }
+
+    if (type == PacketType::BaselineAck) {
+        ByteReader r(payload, payloadLen);
+        uint16_t count = r.ReadU16();
+        if (!r.Ok() || count > 128) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (uint16_t i = 0; i < count; ++i) {
+            uint32_t netId = r.ReadU32();
+            uint32_t ver = r.ReadU32();
+            if (!r.Ok()) break;
+            repWorld_.AckClientBaseline(senderId, netId, ver);
+        }
+        return;
+    }
+
+    if (type == PacketType::BaselineReq) {
+        ByteReader r(payload, payloadLen);
+        uint32_t netId = r.ReadU32();
+        if (!r.Ok()) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        repWorld_.RequestFullBaseline(senderId, netId);
+        return;
+    }
 }
 
 void Server::SendReliableTo(ConnectedPlayer& p, PacketType type, const std::vector<uint8_t>& payload) {
@@ -1037,6 +1180,22 @@ void Server::DisconnectPlayer(uint16_t playerId, const std::string& reason) {
         pedRates_.erase(it->first);
         players_.erase(it);
 
+        auto migrated = repWorld_.HandlePlayerDisconnect(playerId, UdpSocket::NowMs());
+        for (uint32_t nid : migrated) {
+            const NetEntity* ne = repWorld_.Find(nid);
+            if (!ne) continue;
+            GameEventMessage ev{};
+            ev.eventType = GameEventType::AuthorityChange;
+            ev.netId = nid;
+            ev.sourcePlayerId = ne->ownerPlayerId;
+            ev.authorityEpoch = ne->authorityEpoch;
+            ByteWriter ew;
+            WriteGameEvent(ew, ev);
+            for (auto& [oid, op] : players_) {
+                if (op.replication) SendReliableTo(op, PacketType::GameEvent, ew.Data());
+            }
+        }
+
         // Release or transfer ownership of any vehicles held by the departing player
         for (auto& [vid, vs] : vehicles_) {
             if (vs.driverPlayerId == playerId) vs.driverPlayerId = INVALID_PLAYER_ID;
@@ -1135,6 +1294,7 @@ uint32_t Server::CreateServerVehicle(uint32_t modelHash, const Vec3& pos, float 
         vs.engineHealth = 1000.0f;
         vs.timestampMs = static_cast<uint32_t>(UdpSocket::NowMs());
         vehicles_[vs.entityId] = vs;
+        repWorld_.UpsertVehicle(vs.entityId, vs, UdpSocket::NowMs());
 
         ByteWriter w;
         w.WriteVehicleState(vs);

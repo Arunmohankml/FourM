@@ -102,13 +102,15 @@ void ClientNetwork::Disconnect() {
         for (const auto& [id, _] : remoteVehicles_) adapter_.RemoveNetworkVehicle(id);
         remotePlayers_.clear();
         remoteVehicles_.clear();
+        cloneStates_.clear();
+        pendingBaselineAcks_.clear();
     }
 }
 
 void ClientNetwork::SendReliable(PacketType type, const std::vector<uint8_t>& payload) {
     uint16_t seq = peer_.NextSendSeq();
     uint8_t flags = PF_RELIABLE;
-    if (type == PacketType::HandshakeReq) flags |= PF_BATCH;
+    if (type == PacketType::HandshakeReq) flags |= PF_BATCH | PF_REPLICATION;
     if (type == PacketType::HandshakeReq || peer_.Ordered()) flags |= PF_ORDERED;
     auto pkt = BuildPacket(type, flags, seq, peer_.LastRemoteSeq(), payload);
     peer_.TrackOutgoingReliable(seq, pkt, UdpSocket::NowMs());
@@ -217,6 +219,31 @@ void ClientNetwork::Tick() {
         SendUnreliable(PacketType::Heartbeat, {});
     }
 
+    if (nowMs - lastBaselineAckMs_ >= 120) {
+        lastBaselineAckMs_ = nowMs;
+        std::vector<std::pair<uint32_t, uint32_t>> acks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!pendingBaselineAcks_.empty()) {
+                acks.reserve(pendingBaselineAcks_.size());
+                for (const auto& [nid, ver] : pendingBaselineAcks_) {
+                    acks.emplace_back(nid, ver);
+                }
+                pendingBaselineAcks_.clear();
+            }
+        }
+        if (!acks.empty()) {
+            ByteWriter aw;
+            uint16_t count = static_cast<uint16_t>(std::min<size_t>(acks.size(), 120));
+            aw.WriteU16(count);
+            for (uint16_t i = 0; i < count; ++i) {
+                aw.WriteU32(acks[i].first);
+                aw.WriteU32(acks[i].second);
+            }
+            SendUnreliable(PacketType::BaselineAck, aw.Data());
+        }
+    }
+
     // Emit weapon fire events immediately
     {
         Vec3 muzzle{}, target{};
@@ -288,6 +315,7 @@ void ClientNetwork::Tick() {
             ByteWriter w;
             w.WritePlayerState(st);
             SendUnreliable(PacketType::PlayerState, w.Data());
+            EmitLocalGameplayEvents(st);
             if (sentStates_ == 0) {
                 GTAIVAdapter::Log("[Net] First local PlayerState sent pid=" + std::to_string(localPlayerId_) +
                                   " pos=(" + std::to_string(st.position.x) + "," +
@@ -375,12 +403,71 @@ void ClientNetwork::ProcessIncoming(uint64_t nowMs) {
             // Different entities share the datagram counter. Their source
             // timestamps decide freshness, so a late car cannot drop a ped.
             if (!fresh && (!peer_.Ordered() || (hdr.type != uint8_t(PacketType::PlayerState) &&
-                hdr.type != uint8_t(PacketType::VehicleState) && hdr.type != uint8_t(PacketType::StateBatch)))) continue;
+                hdr.type != uint8_t(PacketType::VehicleState) && hdr.type != uint8_t(PacketType::StateBatch) &&
+                hdr.type != uint8_t(PacketType::CloneSync) && hdr.type != uint8_t(PacketType::CloneBatch)))) continue;
         }
 
         ByteReader r(buf + sizeof(hdr), hdr.payloadSize);
         auto type = static_cast<PacketType>(hdr.type);
-        if (type == PacketType::StateBatch && peer_.Ordered() && hdr.flags == PF_SEQUENCED) {
+        if (type == PacketType::CloneBatch && peer_.Ordered() && hdr.flags == PF_SEQUENCED) {
+            const uint8_t* ptr = buf + sizeof(hdr);
+            size_t rem = hdr.payloadSize;
+            while (rem >= 2) {
+                uint16_t recLen = static_cast<uint16_t>(ptr[0]) | (static_cast<uint16_t>(ptr[1]) << 8);
+                ptr += 2;
+                rem -= 2;
+                if (recLen == 0 || recLen > rem) break;
+                ApplyCloneDeltaRecord(ptr, recLen, nowMs, false);
+                ptr += recLen;
+                rem -= recLen;
+            }
+        } else if (type == PacketType::CloneCreate || type == PacketType::CloneSync) {
+            ApplyCloneDeltaRecord(buf + sizeof(hdr), hdr.payloadSize, nowMs, type == PacketType::CloneCreate);
+        } else if (type == PacketType::CloneRemove) {
+            uint32_t netId = r.ReadU32();
+            if (r.Ok()) {
+                uint16_t remPid = INVALID_PLAYER_ID;
+                uint32_t remVid = INVALID_ENTITY_ID;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    auto cit = cloneStates_.find(netId);
+                    if (cit != cloneStates_.end()) {
+                        if (cit->second.type == NetEntityType::Player) {
+                            remPid = cit->second.player.playerId;
+                            remotePlayers_.erase(remPid);
+                        } else if (cit->second.type == NetEntityType::Vehicle) {
+                            remVid = cit->second.vehicle.entityId;
+                            remoteVehicles_.erase(remVid);
+                        }
+                        cloneStates_.erase(cit);
+                    }
+                    pendingBaselineAcks_.erase(netId);
+                }
+                if (remPid != INVALID_PLAYER_ID) adapter_.RemoveRemotePlayer(remPid);
+                if (remVid != INVALID_ENTITY_ID) adapter_.RemoveNetworkVehicle(remVid);
+            }
+        } else if (type == PacketType::GameEvent) {
+            GameEventMessage ev{};
+            if (ReadGameEvent(r, ev)) {
+                if (ev.eventType == GameEventType::AuthorityChange) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    auto cit = cloneStates_.find(ev.netId);
+                    if (cit != cloneStates_.end()) {
+                        cit->second.authorityEpoch = ev.authorityEpoch;
+                        if (cit->second.type == NetEntityType::Vehicle) {
+                            uint32_t vid = cit->second.vehicle.entityId;
+                            cit->second.vehicle.ownerPlayerId = ev.sourcePlayerId;
+                            auto vit = remoteVehicles_.find(vid);
+                            if (vit != remoteVehicles_.end()) {
+                                vit->second.interp.Clear();
+                                vit->second.ownerPlayerId = ev.sourcePlayerId;
+                            }
+                            adapter_.SetLocalAuthority(vid, ev.sourcePlayerId == localPlayerId_);
+                        }
+                    }
+                }
+            }
+        } else if (type == PacketType::StateBatch && peer_.Ordered() && hdr.flags == PF_SEQUENCED) {
             std::lock_guard lock(mutex_);
             DecodeBatch(buf+sizeof(hdr),hdr.payloadSize,[&](const PlayerStateSnapshot& s) {
                 auto it=remotePlayers_.find(s.playerId);
@@ -692,6 +779,165 @@ bool ClientNetwork::EnsureLauncherUi(const std::string& launcherUrl) {
 
 void ClientNetwork::HideLauncherUi() {
     lua_.HideLauncherUi();
+}
+
+void ClientNetwork::ApplyCloneDeltaRecord(const uint8_t* data, size_t len, uint64_t nowMs, bool isCreate) {
+    if (!data || len < 1) return;
+    ByteReader r(data, len);
+    auto et = static_cast<NetEntityType>(data[0]);
+    uint32_t netId = INVALID_ENTITY_ID;
+    uint32_t stateVer = 0;
+    uint32_t epoch = 0;
+    uint16_t dirtyMask = 0;
+
+    bool spawnPlayer = false;
+    bool createVeh = false;
+    PlayerStateSnapshot playerSnap{};
+    VehicleStateSnapshot vehSnap{};
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (et == NetEntityType::Player) {
+            if (len < 19) return;
+            uint32_t peekNid = 0;
+            std::memcpy(&peekNid, data + 1, 4);
+            auto cit = cloneStates_.find(peekNid);
+            if (!isCreate && cit == cloneStates_.end()) {
+                ByteWriter rq;
+                rq.WriteU32(peekNid);
+                QueueReliable(PacketType::BaselineReq, rq.Data());
+                return;
+            }
+            auto& cs = cloneStates_[peekNid];
+            cs.type = NetEntityType::Player;
+            PlayerStateSnapshot tmp = cs.player;
+            if (!ReadPlayerDelta(r, netId, stateVer, epoch, dirtyMask, tmp) || r.Remaining() != 0) return;
+            if (!isCreate && (epoch < cs.authorityEpoch || stateVer <= cs.lastAppliedVersion)) return;
+            cs.player = tmp;
+            cs.lastAppliedVersion = stateVer;
+            cs.authorityEpoch = epoch;
+            pendingBaselineAcks_[netId] = stateVer;
+            if (tmp.playerId != localPlayerId_) {
+                auto rit = remotePlayers_.find(tmp.playerId);
+                if (rit == remotePlayers_.end()) {
+                    remotePlayers_[tmp.playerId].name = "Player#" + std::to_string(tmp.playerId);
+                    remotePlayers_[tmp.playerId].interp.Push(nowMs, tmp);
+                    spawnPlayer = true;
+                    playerSnap = tmp;
+                } else {
+                    rit->second.interp.Push(nowMs, tmp);
+                }
+            }
+        } else if (et == NetEntityType::Vehicle) {
+            if (len < 21) return;
+            uint32_t peekNid = 0;
+            std::memcpy(&peekNid, data + 1, 4);
+            auto cit = cloneStates_.find(peekNid);
+            if (!isCreate && cit == cloneStates_.end()) {
+                ByteWriter rq;
+                rq.WriteU32(peekNid);
+                QueueReliable(PacketType::BaselineReq, rq.Data());
+                return;
+            }
+            auto& cs = cloneStates_[peekNid];
+            cs.type = NetEntityType::Vehicle;
+            VehicleStateSnapshot tmp = cs.vehicle;
+            if (!ReadVehicleDelta(r, netId, stateVer, epoch, dirtyMask, tmp) || r.Remaining() != 0) return;
+            if (!isCreate && (epoch < cs.authorityEpoch || stateVer <= cs.lastAppliedVersion)) return;
+            bool ownerChanged = (epoch != cs.authorityEpoch) || (tmp.ownerPlayerId != cs.vehicle.ownerPlayerId);
+            cs.vehicle = tmp;
+            cs.lastAppliedVersion = stateVer;
+            cs.authorityEpoch = epoch;
+            pendingBaselineAcks_[netId] = stateVer;
+
+            auto vit = remoteVehicles_.find(tmp.entityId);
+            if (vit == remoteVehicles_.end()) {
+                auto& rvi = remoteVehicles_[tmp.entityId];
+                rvi.ownerPlayerId = tmp.ownerPlayerId;
+                rvi.interp.Clear();
+                rvi.interp.Push(nowMs, tmp);
+                createVeh = true;
+                vehSnap = tmp;
+            } else {
+                if (ownerChanged) {
+                    vit->second.interp.Clear();
+                    vit->second.ownerPlayerId = tmp.ownerPlayerId;
+                    adapter_.SetLocalAuthority(tmp.entityId, tmp.ownerPlayerId == localPlayerId_);
+                }
+                if (tmp.ownerPlayerId != localPlayerId_) {
+                    vit->second.interp.Push(nowMs, tmp);
+                }
+            }
+        } else if (et == NetEntityType::Ped) {
+            if (len < 21) return;
+            uint32_t peekNid = 0;
+            std::memcpy(&peekNid, data + 1, 4);
+            auto& cs = cloneStates_[peekNid];
+            cs.type = NetEntityType::Ped;
+            if (ReadPedDelta(r, netId, stateVer, epoch, dirtyMask, cs.ped)) {
+                cs.lastAppliedVersion = stateVer;
+                cs.authorityEpoch = epoch;
+                pendingBaselineAcks_[netId] = stateVer;
+            }
+        } else if (et == NetEntityType::Object) {
+            if (len < 21) return;
+            uint32_t peekNid = 0;
+            std::memcpy(&peekNid, data + 1, 4);
+            auto& cs = cloneStates_[peekNid];
+            cs.type = NetEntityType::Object;
+            if (ReadObjectDelta(r, netId, stateVer, epoch, dirtyMask, cs.object)) {
+                cs.lastAppliedVersion = stateVer;
+                cs.authorityEpoch = epoch;
+                pendingBaselineAcks_[netId] = stateVer;
+            }
+        }
+    }
+
+    if (spawnPlayer) {
+        adapter_.SpawnRemotePlayer(playerSnap.playerId, "Player#" + std::to_string(playerSnap.playerId), playerSnap);
+        UpdateOverlayPlayerList();
+    }
+    if (createVeh) {
+        if (vehSnap.ownerPlayerId == localPlayerId_ && pendingBindCarHandle_ != 0) {
+            adapter_.BindCreatedVehicle(pendingBindCarHandle_, vehSnap);
+            pendingBindCarHandle_ = 0;
+        } else {
+            adapter_.CreateNetworkVehicle(vehSnap);
+        }
+    }
+}
+
+void ClientNetwork::EmitLocalGameplayEvents(const PlayerStateSnapshot& st) {
+    if (!connected_.load() || localPlayerId_ == INVALID_PLAYER_ID) return;
+    auto sendEv = [&](GameEventType t, uint32_t pA = 0, uint32_t pB = 0) {
+        GameEventMessage ev{};
+        ev.eventType = t;
+        ev.netId = ReplicationWorld::PlayerNetId(localPlayerId_);
+        ev.sourcePlayerId = localPlayerId_;
+        ev.paramA = pA;
+        ev.paramB = pB;
+        ev.vecA = st.position;
+        ByteWriter w;
+        WriteGameEvent(w, ev);
+        QueueReliable(PacketType::GameEvent, w.Data());
+    };
+    if (st.weaponHash != prevLocalWeapon_) {
+        sendEv(GameEventType::WeaponSwitch, st.weaponHash, prevLocalWeapon_);
+        prevLocalWeapon_ = st.weaponHash;
+    }
+    if ((st.moveFlags & PMF_RELOADING) && !(prevLocalMoveFlags_ & PMF_RELOADING)) {
+        sendEv(GameEventType::WeaponReload, st.weaponHash);
+    }
+    if ((st.moveFlags & PMF_JUMPING) && !(prevLocalMoveFlags_ & PMF_JUMPING)) {
+        sendEv(GameEventType::PlayerJump);
+    }
+    if ((st.moveFlags & PMF_RAGDOLL) != (prevLocalMoveFlags_ & PMF_RAGDOLL)) {
+        sendEv((st.moveFlags & PMF_RAGDOLL) ? GameEventType::RagdollStart : GameEventType::RagdollStop);
+    }
+    if ((st.moveFlags & PMF_DEAD) && !(prevLocalMoveFlags_ & PMF_DEAD)) {
+        sendEv(GameEventType::PlayerDeath);
+    }
+    prevLocalMoveFlags_ = st.moveFlags;
 }
 
 void ClientNetwork::UpdateOverlayPlayerList() {

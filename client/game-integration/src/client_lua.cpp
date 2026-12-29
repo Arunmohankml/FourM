@@ -349,6 +349,7 @@ int Lua_InvokeNative(lua_State* L) {
             if (vk != 0) down = ((GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0);
         }
         if (hash == 0x540D127D) {
+            clr->RequireNextFrame();
             bool just = (dik > 0 && dik < 256) ? s_frameJustPressed[dik] : false;
             lua_pushboolean(L, just ? 1 : 0);
         } else {
@@ -436,6 +437,13 @@ int Lua_InvokeNative(lua_State* L) {
     // below for both requests and queries, even on repeated calls.
     if (hash == 0x7B173ED2) { // SetNetworkWalkModeEnabled (no-op in FourM)
         return 0;
+    }
+    // Immediate-mode draws must be issued on every game frame, including at 120 Hz.
+    switch (hash) {
+    case 0x6ADD40EC: case 0x22417905: case 0x4BD4248E: case 0x7CB404D4:
+    case 0x58C41E8F: case 0x2D1D17C9: case 0x3B2526E3: case 0x661B239A:
+        clr->RequireNextFrame();
+        break;
     }
     if (hash == 0x6ADD40EC && (!lua_isinteger(L, 2) || lua_tointeger(L, 2) == 0)) {
         static std::unordered_set<std::string> s_drawSpriteWarned;
@@ -1112,7 +1120,7 @@ void ClientLuaRuntime::Shutdown() {
     resourcesLoaded_ = false;
     focusedResource_.clear();
     focusedHasKeyboard_ = focusedHasCursor_ = false;
-    lastTickMs_ = 0;
+    frameSensitive_ = false;
     threads_.clear();
     nextThreadWake_=profileSince_=0; luaCosts_.clear();
     pendingThreads_.clear();
@@ -1314,6 +1322,7 @@ bool ClientLuaRuntime::LoadDownloadedResources(const std::string& cacheDir) {
     }
 
     nui_.SetCacheDir(cacheDir);
+    GTAIVAdapter::RegisterStreamedAssets(cacheDir);
     if (!nuiInitialized_) {
         EnsureNuiInitialized();
     }
@@ -1474,10 +1483,6 @@ bool ClientLuaRuntime::LoadDownloadedResources(const std::string& cacheDir) {
 
 void ClientLuaRuntime::Tick(uint64_t nowMs) {
     if (!L_) return;
-    if (lastTickMs_ != 0 && nowMs - lastTickMs_ < 15) {
-        return;
-    }
-    lastTickMs_ = nowMs;
 
     {
         HWND gw = static_cast<HWND>(adapter_.GetGameWindowHandle());
@@ -1560,6 +1565,7 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
         std::string previous = currentResource_;
         currentResource_ = threads_[i].ownerResource;
         auto started=std::chrono::steady_clock::now();
+        frameSensitive_ = false;
         int status = lua_resume(co, L_, 0, &nres);
         auto us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now()-started).count());
@@ -1569,7 +1575,7 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
         if (status == LUA_YIELD) {
             lua_Integer waitMs = (nres > 0 && lua_isinteger(co, -1)) ? lua_tointeger(co, -1) : 0;
             lua_pop(co, nres);
-            uint64_t effectiveWait = (waitMs > 0) ? static_cast<uint64_t>(waitMs) : 16;
+            uint64_t effectiveWait = (waitMs > 0) ? static_cast<uint64_t>(waitMs) : (frameSensitive_ ? 0 : 16);
             threads_[i].wakeAtMs = nowMs + effectiveWait;
             nextWake=std::min(nextWake,threads_[i].wakeAtMs);
             ++i;

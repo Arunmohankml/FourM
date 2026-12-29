@@ -494,7 +494,7 @@ bool HttpGetRaw(const std::string& host, uint16_t port, const std::string& reqPa
         return false;
     }
 
-    DWORD timeoutMs = 800;
+    DWORD timeoutMs = (reqPath.rfind("/files/", 0) == 0) ? 5000 : 800;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 

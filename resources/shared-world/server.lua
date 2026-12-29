@@ -29,8 +29,8 @@ function FourMWorld.move(id,x,y,z,h)
     e.revision,e.epoch,e.last=e.revision+1,e.epoch+1,tick
 end
 RegisterNetEvent('world:ready')
-AddEventHandler('world:ready',function()
-    ready[source]=true
+AddEventHandler('world:ready',function(version)
+    ready[source]=version==2 and 2 or 1
     TriggerClientEvent('world:subscribed',source)
 end)
 AddEventHandler('playerDropped',function()
@@ -157,8 +157,12 @@ local function stream()
         for p in pairs(viewers) do
             if e.seen[p]~=e.revision then
                 if p~=e.owner or e.sentEpoch~=e.epoch or not e.seen[p] then
-                    TriggerClientEvent('world:in',p,id,e.kind,e.model,e.driver,e.x,e.y,e.z,e.h,
-                        e.speed,e.epoch,p==e.owner,e.ragdoll or false)
+                    if ready[p]==2 and e.seen[p] and e.sentEpoch==e.epoch then
+                        TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false)
+                    else
+                        TriggerClientEvent('world:in',p,id,e.kind,e.model,e.driver,e.x,e.y,e.z,e.h,
+                            e.speed,e.epoch,p==e.owner,e.ragdoll or false)
+                    end
                 end
                 e.seen[p]=e.revision
             end

@@ -3,6 +3,7 @@
 #include "fourm/common.hpp"
 #include "fourm/motion.hpp"
 #include "fourm/protocol.hpp"
+#include "fourm/replication.hpp"
 #include "fourm/udp_socket.hpp"
 #include "fourm_client/client_lua.hpp"
 #include "fourm_client/gtaiv_adapter.hpp"
@@ -88,8 +89,24 @@ private:
         uint16_t ownerPlayerId = INVALID_PLAYER_ID;
         MotionTrack<VehicleStateSnapshot> interp;
     };
+    struct ClientCloneState {
+        NetEntityType type = NetEntityType::Player;
+        uint32_t lastAppliedVersion = 0;
+        uint32_t authorityEpoch = 0;
+        PlayerStateSnapshot player{};
+        VehicleStateSnapshot vehicle{};
+        PedStateSnapshot ped{};
+        ObjectStateSnapshot object{};
+    };
+    void ApplyCloneDeltaRecord(const uint8_t* data, size_t len, uint64_t nowMs, bool isCreate);
+    void EmitLocalGameplayEvents(const PlayerStateSnapshot& st);
     std::unordered_map<uint16_t, RemoteInterp> remotePlayers_;
     std::unordered_map<uint32_t, RemoteVehInterp> remoteVehicles_;
+    std::unordered_map<uint32_t, ClientCloneState> cloneStates_;
+    std::unordered_map<uint32_t, uint32_t> pendingBaselineAcks_;
+    uint64_t lastBaselineAckMs_ = 0;
+    uint32_t prevLocalWeapon_ = 0;
+    uint16_t prevLocalMoveFlags_ = 0;
     std::mutex mutex_;
 };
 

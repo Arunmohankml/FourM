@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <thread>
@@ -1163,6 +1164,406 @@ static bool MatchesInstalled1070(HMODULE module) {
            nt->FileHeader.TimeDateStamp == 0x4bd9efbe && nt->OptionalHeader.SizeOfImage == 0x1851000;
 }
 
+namespace {
+
+struct StreamedAssetEntry {
+    std::string filePath;
+    uint64_t fileSize = 0;
+    uint8_t rscVersion = 0;
+    uint32_t rscFlags = 0;
+    bool hasRscHeader = false;
+};
+
+struct StreamedOpenHandle {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    uint64_t fileSize = 0;
+    uint64_t pos = 0;
+};
+
+std::mutex g_streamOverrideMutex;
+std::unordered_map<std::string, StreamedAssetEntry> g_streamOverrides;
+std::unordered_set<std::string> g_streamLoggedAssets;
+
+std::mutex g_streamHandleMutex;
+std::unordered_map<uint32_t, HANDLE> g_streamBulkHandles;
+std::unordered_map<uint32_t, StreamedOpenHandle> g_streamOpenHandles;
+uint32_t g_nextStreamHandleId = 1;
+
+bool g_packfileVtableHooked = false;
+
+using PackOpenFn = uint32_t(__thiscall*)(void*, const char*, bool);
+using PackOpenBulkFn = uint32_t(__thiscall*)(void*, const char*, uint64_t*);
+using PackReadFn = int(__thiscall*)(void*, uint32_t, void*, int);
+using PackReadBulkFn = int(__thiscall*)(void*, uint32_t, uint64_t, void*, int);
+using PackSeekFn = int(__thiscall*)(void*, uint32_t, int, int);
+using PackCloseFn = int(__thiscall*)(void*, uint32_t);
+using PackCloseBulkFn = int(__thiscall*)(void*, uint32_t);
+using PackSizeFn = int(__thiscall*)(void*, uint32_t);
+using PackGetFileSizeFn = uint64_t(__thiscall*)(void*, const char*);
+using PackGetAttributesFn = uint32_t(__thiscall*)(void*, const char*);
+using PackGetResourceVersionFn = uint32_t(__thiscall*)(void*, const char*, uint32_t*);
+using PackGetBulkOffsetFn = uint32_t(__thiscall*)(void*, const char*);
+
+PackOpenFn g_origPackOpen = nullptr;
+PackOpenBulkFn g_origPackOpenBulk = nullptr;
+PackReadFn g_origPackRead = nullptr;
+PackReadBulkFn g_origPackReadBulk = nullptr;
+PackSeekFn g_origPackSeek = nullptr;
+PackCloseFn g_origPackClose = nullptr;
+PackCloseBulkFn g_origPackCloseBulk = nullptr;
+PackSizeFn g_origPackSize = nullptr;
+PackGetFileSizeFn g_origPackGetFileSize = nullptr;
+PackGetAttributesFn g_origPackGetAttributes = nullptr;
+PackGetResourceVersionFn g_origPackGetResourceVersion = nullptr;
+PackGetBulkOffsetFn g_origPackGetBulkOffset = nullptr;
+
+std::string ExtractLowerBasename(const char* path) {
+    if (!path || !*path) return {};
+    const char* lastSlash = path;
+    for (const char* p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\') lastSlash = p + 1;
+    }
+    std::string out(lastSlash);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool LookupStreamedAsset(const char* filename, StreamedAssetEntry& out, bool logServe = false) {
+    std::string base = ExtractLowerBasename(filename);
+    if (base.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_streamOverrideMutex);
+    auto it = g_streamOverrides.find(base);
+    if (it == g_streamOverrides.end()) return false;
+    out = it->second;
+    if (logServe && g_streamLoggedAssets.insert(base).second) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "[Stream] Serving custom asset '%s' (%llu bytes, rsc=%d ver=%u flags=0x%08X)",
+                      base.c_str(), static_cast<unsigned long long>(out.fileSize),
+                      out.hasRscHeader ? 1 : 0, static_cast<unsigned>(out.rscVersion), out.rscFlags);
+        AdapterLog(buf);
+    }
+    return true;
+}
+
+uint32_t __fastcall Hook_Packfile_Open(void* self, void*, const char* filename, bool readOnly) {
+    StreamedAssetEntry entry;
+    if (readOnly && LookupStreamedAsset(filename, entry, true)) {
+        HANDLE hFile = CreateFileA(entry.filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            uint32_t id = 0xF3000000u | (g_nextStreamHandleId++ & 0x00FFFFFFu);
+            g_streamOpenHandles[id] = {hFile, entry.fileSize, 0};
+            return id;
+        }
+    }
+    return g_origPackOpen(self, filename, readOnly);
+}
+
+uint32_t __fastcall Hook_Packfile_OpenBulk(void* self, void*, const char* filename, uint64_t* outOffset) {
+    StreamedAssetEntry entry;
+    if (LookupStreamedAsset(filename, entry, true)) {
+        HANDLE hFile = CreateFileA(entry.filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            if (outOffset) *outOffset = 0;
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            uint32_t id = 0xF4000000u | (g_nextStreamHandleId++ & 0x00FFFFFFu);
+            g_streamBulkHandles[id] = hFile;
+            return id;
+        }
+    }
+    return g_origPackOpenBulk(self, filename, outOffset);
+}
+
+int __fastcall Hook_Packfile_Read(void* self, void*, uint32_t handle, void* outBuf, int size) {
+    if ((handle & 0xFF000000u) == 0xF3000000u) {
+        if (!outBuf || size <= 0) return 0;
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        uint64_t pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            auto it = g_streamOpenHandles.find(handle);
+            if (it == g_streamOpenHandles.end()) return -1;
+            hFile = it->second.hFile;
+            pos = it->second.pos;
+        }
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+        DWORD bytesRead = 0;
+        if (!ReadFile(hFile, outBuf, static_cast<DWORD>(size), &bytesRead, &ov)) {
+            if (GetLastError() != ERROR_HANDLE_EOF) return -1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            auto it = g_streamOpenHandles.find(handle);
+            if (it != g_streamOpenHandles.end()) it->second.pos += bytesRead;
+        }
+        return static_cast<int>(bytesRead);
+    }
+    return g_origPackRead(self, handle, outBuf, size);
+}
+
+int __fastcall Hook_Packfile_ReadBulk(void* self, void*, uint32_t handle, uint64_t offset, void* outBuf, int size) {
+    if ((handle & 0xFF000000u) == 0xF4000000u) {
+        if (!outBuf || size <= 0) return 0;
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            auto it = g_streamBulkHandles.find(handle);
+            if (it == g_streamBulkHandles.end()) return -1;
+            hFile = it->second;
+        }
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD bytesRead = 0;
+        if (!ReadFile(hFile, outBuf, static_cast<DWORD>(size), &bytesRead, &ov)) {
+            if (GetLastError() != ERROR_HANDLE_EOF) return -1;
+        }
+        return static_cast<int>(bytesRead);
+    }
+    return g_origPackReadBulk(self, handle, offset, outBuf, size);
+}
+
+int __fastcall Hook_Packfile_Seek(void* self, void*, uint32_t handle, int offset, int whence) {
+    if ((handle & 0xFF000000u) == 0xF3000000u) {
+        std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+        auto it = g_streamOpenHandles.find(handle);
+        if (it == g_streamOpenHandles.end()) return -1;
+        int64_t target = static_cast<int64_t>(it->second.pos);
+        if (whence == 0) target = offset;
+        else if (whence == 1) target += offset;
+        else if (whence == 2) target = static_cast<int64_t>(it->second.fileSize) + offset;
+        if (target < 0) target = 0;
+        if (static_cast<uint64_t>(target) > it->second.fileSize) target = static_cast<int64_t>(it->second.fileSize);
+        it->second.pos = static_cast<uint64_t>(target);
+        return static_cast<int>(it->second.pos);
+    }
+    return g_origPackSeek(self, handle, offset, whence);
+}
+
+int __fastcall Hook_Packfile_Close(void* self, void*, uint32_t handle) {
+    if ((handle & 0xFF000000u) == 0xF3000000u) {
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            auto it = g_streamOpenHandles.find(handle);
+            if (it == g_streamOpenHandles.end()) return -1;
+            hFile = it->second.hFile;
+            g_streamOpenHandles.erase(it);
+        }
+        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        return 0;
+    }
+    return g_origPackClose(self, handle);
+}
+
+int __fastcall Hook_Packfile_CloseBulk(void* self, void*, uint32_t handle) {
+    if ((handle & 0xFF000000u) == 0xF4000000u) {
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+            auto it = g_streamBulkHandles.find(handle);
+            if (it == g_streamBulkHandles.end()) return -1;
+            hFile = it->second;
+            g_streamBulkHandles.erase(it);
+        }
+        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        return 0;
+    }
+    return g_origPackCloseBulk(self, handle);
+}
+
+int __fastcall Hook_Packfile_Size(void* self, void*, uint32_t handle) {
+    if ((handle & 0xFF000000u) == 0xF3000000u) {
+        std::lock_guard<std::mutex> lk(g_streamHandleMutex);
+        auto it = g_streamOpenHandles.find(handle);
+        if (it == g_streamOpenHandles.end()) return -1;
+        return static_cast<int>(it->second.fileSize);
+    }
+    return g_origPackSize(self, handle);
+}
+
+uint64_t __fastcall Hook_Packfile_GetFileSize(void* self, void*, const char* filename) {
+    StreamedAssetEntry entry;
+    if (LookupStreamedAsset(filename, entry)) {
+        return entry.fileSize;
+    }
+    return g_origPackGetFileSize(self, filename);
+}
+
+uint32_t __fastcall Hook_Packfile_GetAttributes(void* self, void*, const char* filename) {
+    StreamedAssetEntry entry;
+    if (LookupStreamedAsset(filename, entry)) {
+        return 1;
+    }
+    return g_origPackGetAttributes(self, filename);
+}
+
+uint32_t __fastcall Hook_Packfile_GetResourceVersion(void* self, void*, const char* filename, uint32_t* outFlags) {
+    StreamedAssetEntry entry;
+    if (LookupStreamedAsset(filename, entry, true) && entry.hasRscHeader) {
+        if (outFlags) *outFlags = entry.rscFlags;
+        return entry.rscVersion;
+    }
+    return g_origPackGetResourceVersion(self, filename, outFlags);
+}
+
+uint32_t __fastcall Hook_Packfile_GetBulkOffset(void* self, void*, const char* filename) {
+    StreamedAssetEntry entry;
+    if (LookupStreamedAsset(filename, entry)) {
+        return 0;
+    }
+    return g_origPackGetBulkOffset(self, filename);
+}
+
+void InstallPackfileStreamingHooks(uintptr_t base) {
+    if (g_packfileVtableHooked) return;
+    // rage::fiPackfile vtable in GTAIV.exe 1.0.7.0: VA 0x00EB9F84 -> RVA 0xAB9F84
+    auto* vtable = reinterpret_cast<uintptr_t*>(base + 0xAB9F84);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(vtable, 32 * sizeof(uintptr_t), PAGE_READWRITE, &oldProt)) {
+        AdapterLog("[Stream] VirtualProtect failed on fiPackfile vtable");
+        return;
+    }
+    g_origPackOpen = reinterpret_cast<PackOpenFn>(vtable[1]);
+    g_origPackOpenBulk = reinterpret_cast<PackOpenBulkFn>(vtable[2]);
+    g_origPackRead = reinterpret_cast<PackReadFn>(vtable[5]);
+    g_origPackReadBulk = reinterpret_cast<PackReadBulkFn>(vtable[6]);
+    g_origPackSeek = reinterpret_cast<PackSeekFn>(vtable[9]);
+    g_origPackClose = reinterpret_cast<PackCloseFn>(vtable[10]);
+    g_origPackCloseBulk = reinterpret_cast<PackCloseBulkFn>(vtable[11]);
+    g_origPackSize = reinterpret_cast<PackSizeFn>(vtable[12]);
+    g_origPackGetFileSize = reinterpret_cast<PackGetFileSizeFn>(vtable[18]);
+    g_origPackGetAttributes = reinterpret_cast<PackGetAttributesFn>(vtable[25]);
+    g_origPackGetResourceVersion = reinterpret_cast<PackGetResourceVersionFn>(vtable[27]);
+    g_origPackGetBulkOffset = reinterpret_cast<PackGetBulkOffsetFn>(vtable[29]);
+
+    vtable[1] = reinterpret_cast<uintptr_t>(&Hook_Packfile_Open);
+    vtable[2] = reinterpret_cast<uintptr_t>(&Hook_Packfile_OpenBulk);
+    vtable[5] = reinterpret_cast<uintptr_t>(&Hook_Packfile_Read);
+    vtable[6] = reinterpret_cast<uintptr_t>(&Hook_Packfile_ReadBulk);
+    vtable[9] = reinterpret_cast<uintptr_t>(&Hook_Packfile_Seek);
+    vtable[10] = reinterpret_cast<uintptr_t>(&Hook_Packfile_Close);
+    vtable[11] = reinterpret_cast<uintptr_t>(&Hook_Packfile_CloseBulk);
+    vtable[12] = reinterpret_cast<uintptr_t>(&Hook_Packfile_Size);
+    vtable[18] = reinterpret_cast<uintptr_t>(&Hook_Packfile_GetFileSize);
+    vtable[25] = reinterpret_cast<uintptr_t>(&Hook_Packfile_GetAttributes);
+    vtable[27] = reinterpret_cast<uintptr_t>(&Hook_Packfile_GetResourceVersion);
+    vtable[29] = reinterpret_cast<uintptr_t>(&Hook_Packfile_GetBulkOffset);
+
+    VirtualProtect(vtable, 32 * sizeof(uintptr_t), oldProt, &oldProt);
+    g_packfileVtableHooked = true;
+    AdapterLog("[Stream] Hooked rage::fiPackfile vtable (0xAB9F84) for custom asset streaming");
+}
+
+void RegisterStreamedAssetFile(const std::filesystem::path& filePath) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(filePath, ec)) return;
+    std::string ext = filePath.extension().string();
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (ext != ".wft" && ext != ".wtd") return;
+
+    std::string base = filePath.filename().string();
+    for (char& ch : base) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    uint64_t fsize = std::filesystem::file_size(filePath, ec);
+    if (ec || fsize == 0) return;
+
+    StreamedAssetEntry entry;
+    entry.filePath = filePath.string();
+    entry.fileSize = fsize;
+
+    std::ifstream f(filePath, std::ios::binary);
+    if (f.is_open()) {
+        uint8_t hdr[12]{};
+        f.read(reinterpret_cast<char*>(hdr), 12);
+        if (f.gcount() == 12 && hdr[0] == 'R' && hdr[1] == 'S' && hdr[2] == 'C' && hdr[3] == 0x05) {
+            uint32_t ver = 0;
+            uint32_t flags = 0;
+            std::memcpy(&ver, hdr + 4, 4);
+            std::memcpy(&flags, hdr + 8, 4);
+            entry.rscVersion = static_cast<uint8_t>(ver & 0xFFu);
+            entry.rscFlags = flags;
+            entry.hasRscHeader = true;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_streamOverrideMutex);
+    g_streamOverrides[base] = std::move(entry);
+}
+
+void TryRegisterEarlyCacheFromConnectJson() {
+    wchar_t exePath[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
+    std::filesystem::path cfgPath = std::filesystem::path(exePath).parent_path() / "fourm_connect.json";
+    std::ifstream cf(cfgPath);
+    if (!cf.is_open()) return;
+    std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    auto keyPos = text.find("\"cacheDir\"");
+    if (keyPos == std::string::npos) return;
+    auto colon = text.find(':', keyPos);
+    auto q1 = text.find('"', colon);
+    auto q2 = text.find('"', q1 + 1);
+    while (q2 != std::string::npos && text[q2 - 1] == '\\') {
+        q2 = text.find('"', q2 + 1);
+    }
+    if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1 + 1) return;
+    std::string raw = text.substr(q1 + 1, q2 - q1 - 1);
+    std::string cacheDir;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            cacheDir.push_back(raw[++i]);
+        } else {
+            cacheDir.push_back(raw[i]);
+        }
+    }
+    if (!cacheDir.empty()) {
+        GTAIVAdapter::RegisterStreamedAssets(cacheDir);
+    }
+}
+
+} // namespace
+
+void GTAIVAdapter::RegisterStreamedAssets(const std::string& cacheDir) {
+    if (cacheDir.empty()) return;
+    std::error_code ec;
+    std::filesystem::path root(cacheDir);
+    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) return;
+
+    size_t beforeCount = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_streamOverrideMutex);
+        beforeCount = g_streamOverrides.size();
+    }
+
+    for (const auto& resEntry : std::filesystem::directory_iterator(root, ec)) {
+        if (!resEntry.is_directory(ec)) continue;
+        std::filesystem::path streamDir = resEntry.path() / "stream";
+        if (!std::filesystem::exists(streamDir, ec) || !std::filesystem::is_directory(streamDir, ec)) continue;
+        for (const auto& asset : std::filesystem::recursive_directory_iterator(streamDir, ec)) {
+            if (!asset.is_regular_file(ec)) continue;
+            RegisterStreamedAssetFile(asset.path());
+        }
+    }
+
+    size_t afterCount = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_streamOverrideMutex);
+        afterCount = g_streamOverrides.size();
+    }
+    if (afterCount > 0) {
+        AdapterLog("[Stream] Registered " + std::to_string(afterCount) +
+                   " custom streamed assets (+" + std::to_string(afterCount >= beforeCount ? afterCount - beforeCount : 0) +
+                   ") from " + cacheDir);
+    }
+}
+
 void GTAIVAdapter::ApplyEarlyPatches() {
     HMODULE hMod = GetModuleHandleW(nullptr);
     if (!MatchesInstalled1070(hMod)) return;
@@ -1216,6 +1617,8 @@ void GTAIVAdapter::ApplyEarlyPatches() {
 
     // Remove initial loading screens (Legal, R*, etc.)
     g_gtaBase = base;
+    TryRegisterEarlyCacheFromConnectJson();
+    InstallPackfileStreamingHooks(base);
     auto* rmLoadCall = reinterpret_cast<uint8_t*>(base + 0x024B26);
     if (VirtualProtect(rmLoadCall, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
         if (rmLoadCall[0] == 0xE8) {
@@ -2567,7 +2970,8 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             }
         }
         if (knockdown && health > uint32_t(amount)) {
-            InvokeNativeVoid(ResolveNative(0x1A0F56C5), contactPed, 100, 1000, 0, 1, 1, 0);
+            if (!InvokeNativeRet<int>(ResolveNative(0x3E251ADE), 0, contactPed))
+                InvokeNativeVoid(ResolveNative(0x1A0F56C5), contactPed, 100, 1000, 0, 1, 1, 0);
             InvokeNativeVoid(ResolveNative(HASH_SET_CHAR_VELOCITY), contactPed,
                              velocity.x, velocity.y, velocity.z);
         }
@@ -2668,7 +3072,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     !InvokeNativeRet<int>(ResolveNative(HASH_IS_CHAR_IN_ANY_CAR), 0, contactPed) &&
                     (closeOverlap || InvokeNativeRet<int>(ResolveNative(HASH_IS_CHAR_TOUCHING_VEH), 0, contactPed, vh.nativeHandle))) {
                     applyContact(std::clamp(int(speed * 2.2f), 6, 35), true,
-                                 {ts.velocity.x * .5f, ts.velocity.y * .5f, 3.2f}, 420);
+                                 VehicleHitVelocity(ts.velocity, deltaNow), 420);
                 }
             }
             uint32_t h = vh.nativeHandle;
@@ -2843,7 +3247,6 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
     auto fnAimCoord = ResolveNative(HASH_TASK_AIM_GUN_AT_COORD);
     auto fnShootCoord = ResolveNative(HASH_TASK_SHOOT_AT_COORD);
     auto fnClearTasks = ResolveNative(HASH_CLEAR_CHAR_TASKS);
-    auto fnClearTasksImm = ResolveNative(HASH_CLEAR_CHAR_TASKS_IMM);
     auto fnClearSecTask = ResolveNative(HASH_CLEAR_CHAR_SEC_TASK);
     auto fnIsGettingUp = ResolveNative(HASH_IS_CHAR_GETTING_UP);
     auto fnGetCharSpeed = ResolveNative(HASH_GET_CHAR_SPEED);
@@ -2969,9 +3372,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 if (carHit && nowMs - rp.lastHitSentMs >= 450) {
                     rp.lastHitSentMs = nowMs;
-                    float invSpd = carSpd > 0.01f ? (1.0f / carSpd) : 0.0f;
-                    Vec3 dir{lastDrivenCarVel_.x * invSpd, lastDrivenCarVel_.y * invSpd, 0.0f};
-                    Vec3 imp{lastDrivenCarVel_.x * 0.55f + dir.x * 1.8f, lastDrivenCarVel_.y * 0.55f + dir.y * 1.8f, 3.2f};
+                    Vec3 imp = VehicleHitVelocity(lastDrivenCarVel_, rp.targetState.position - cachedLocalVehState_.position);
                     float dmg = static_cast<float>(std::clamp(int(carSpd * 2.2f), 8, 35));
                     localImpacts_.push_back({it->first, 3, 0, dmg, imp});
                     if (localImpacts_.size() > 32) localImpacts_.pop_front();
@@ -3199,6 +3600,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             }
 
             g_syncPhase = "syncPedOnFoot";
+            bool movingAim = false;
             if (!inSyncedVehicle && !isDead) {
                 float curX = 0, curY = 0, curZ = 0;
                 if (fnGetCoords) {
@@ -3209,6 +3611,45 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 float dz = rp.targetState.position.z - curZ;
                 float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 
+                // The victim simulates the collision. Keep locomotion and hard position
+                // corrections off the replica while Euphoria owns its body and get-up.
+                bool ragdoll = (rp.targetState.moveFlags & PMF_RAGDOLL) != 0;
+                bool physical = InvokeNativeRet<int>(ResolveNative(0x3E251ADE), 0, rp.nativeHandle) != 0;
+                if (ragdoll) {
+                    if (!rp.wasRagdoll) {
+                        rp.wasRagdoll = true;
+                        rp.wasMoving = false;
+                        rp.drive = {};
+                        rp.activeClip = 0;
+                    }
+                    if (nowMs >= rp.nextRagdollMs) {
+                        if (!physical) {
+                            InvokeNativeVoid(ResolveNative(0x1A0F56C5), rp.nativeHandle, 100, 750, 0, 1, 1, 0);
+                        }
+                        if (!physical || dist > .32f) {
+                            const auto& v = rp.targetState.velocity;
+                            float gain = std::min(3.f, 4.f / std::max(dist, .01f));
+                            InvokeNativeVoid(fnSetCharVel, rp.nativeHandle,
+                                v.x + gain * dx, v.y + gain * dy, v.z + gain * dz);
+                        }
+                        rp.nextRagdollMs = nowMs + 90;
+                    }
+                    ++it;
+                    continue;
+                }
+                if (rp.wasRagdoll) {
+                    rp.wasRagdoll = false;
+                    rp.nextRagdollMs = 0;
+                    rp.ragdollEndedMs = nowMs;
+                    if (physical) InvokeNativeVoid(ResolveNative(0x762301C8), rp.nativeHandle, 1);
+                }
+                bool isGettingUpNow = fnIsGettingUp &&
+                    InvokeNativeRet<int>(fnIsGettingUp, 0, rp.nativeHandle) != 0;
+                if (physical || isGettingUpNow || (rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs < 250)) {
+                    ++it;
+                    continue;
+                }
+                rp.ragdollEndedMs = 0;
                 auto command = rp.drive.Update(rp.targetState, {curX,curY,curZ}, nowMs);
                 ++deviations_;
                 deviationSum_ += dist;
@@ -3249,42 +3690,6 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     rp.wasCrouching = crouch;
                     InvokeNativeVoid(fnSetDuck ? fnSetDuck : fnToggleDuck, rp.nativeHandle, uint32_t(crouch));
                 }
-                bool ragdoll = (rp.targetState.moveFlags & PMF_RAGDOLL) != 0;
-                bool inRagdollNow = (InvokeNativeRet<int>(ResolveNative(0x3E251ADE), 0, rp.nativeHandle) != 0);
-                if (ragdoll) {
-                    if (!rp.wasRagdoll) {
-                        rp.wasRagdoll = true;
-                        rp.ragdollEndedMs = 0;
-                        rp.wasMoving = false;
-                        rp.drive.refresh = 0;
-                        if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
-                        if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
-                    }
-                    if (nowMs >= rp.nextRagdollMs) {
-                        if (!inRagdollNow) {
-                            InvokeNativeVoid(ResolveNative(0x1A0F56C5), rp.nativeHandle, 100, 750, 0, 1, 1, 0);
-                            const auto& v = rp.targetState.velocity;
-                            InvokeNativeVoid(fnSetCharVel, rp.nativeHandle, v.x, v.y, v.z);
-                        } else if (dist > .32f && !command.snap) {
-                            // Let local joints simulate freely. Correct only root drift.
-                            const auto& v = command.velocity;
-                            InvokeNativeVoid(fnSetCharVel, rp.nativeHandle, v.x, v.y, v.z);
-                        }
-                        rp.nextRagdollMs = nowMs + 90;
-                    }
-                } else if (rp.wasRagdoll || inRagdollNow || rp.nextRagdollMs) {
-                    InvokeNativeVoid(ResolveNative(0x762301C8), rp.nativeHandle, 1);
-                    if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
-                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
-                    rp.wasRagdoll = false;
-                    rp.nextRagdollMs = 0;
-                    if (rp.ragdollEndedMs == 0) rp.ragdollEndedMs = nowMs;
-                    rp.wasMoving = false;
-                    rp.drive.refresh = 0;
-                    rp.nextIdleClearMs = 0;
-                }
-                bool isGettingUpNow = !ragdoll && fnIsGettingUp &&
-                                      (InvokeNativeRet<int>(fnIsGettingUp, 0, rp.nativeHandle) != 0);
                 auto clip = FindClip(rp.targetState);
                 const auto& target = rp.targetState;
                 ScriptClip scripted{target.scriptGroup.c_str(),target.scriptAnim.c_str(),8};
@@ -3293,19 +3698,6 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 bool strike = clip && IsStrike(rp.targetState);
                 if (ragdoll || command.airborne || (rp.targetState.moveFlags & PMF_SWIMMING) ||
                     (!strike && (rp.targetState.moveFlags & (PMF_MELEE | PMF_AIMING | PMF_FIRING)))) clip = nullptr;
-                if (isGettingUpNow &&
-                    ((rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs > 550) ||
-                     command.move || command.jump || clip != nullptr)) {
-                    auto fnClr = fnClearTasksImm ? fnClearTasksImm : fnClearTasks;
-                    if (fnClr) InvokeNativeVoid(fnClr, rp.nativeHandle);
-                    if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
-                    if (fnSetCharCoordsNoOff && dist > 0.25f) {
-                        InvokeNativeVoid(fnSetCharCoordsNoOff, rp.nativeHandle,
-                            rp.targetState.position.x, rp.targetState.position.y, rp.targetState.position.z);
-                    }
-                    isGettingUpNow = false;
-                    rp.ragdollEndedMs = 0;
-                }
                 if (clip && (rp.activeClip != clip->nameKey ||
                     (strike && rp.lastStrikePhase > rp.targetState.animPhase + 18000))) {
                     rp.nextClipMs = 0;
@@ -3384,14 +3776,25 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 float hDiff = std::abs(hDelta);
                 bool turningInPlace = senderIdle && !command.stop && !rp.wasMoving &&
                                       ((rp.wasTurning && hDiff > 6.0f) || hDiff > 10.0f);
-                if (!jumpStarting && !isGettingUpNow && !clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
+                auto aimWalk = ResolveNative(0x2A2959DA);
+                movingAim = aimWalk && command.mode && rp.targetState.weaponHash &&
+                    (rp.targetState.moveFlags & PMF_AIMING) && !clip && !meleePlaying &&
+                    !jumpStarting && !pedInAirNow && !pedJumpAnimNow;
+                if (movingAim) {
+                    if (command.move || nowMs >= rp.nextAimMs) {
+                        const auto& d = command.destination;
+                        const auto& t = rp.targetState.aimTarget;
+                        InvokeNativeVoid(aimWalk, rp.nativeHandle, d.x, d.y, groundZ, command.mode,
+                                         .25f, .5f, uint32_t(0), t.x, t.y, t.z, uint32_t(0));
+                        rp.nextAimMs = nowMs + 220;
+                    }
+                } else if (!jumpStarting && !isGettingUpNow && !clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
                     !ragdoll && command.move && fnGoStraight) {
                     rp.wasTurning = false;
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
                                      groundZ,command.mode,uint32_t(900));
                 } else if (senderIdle && !turningInPlace &&
-                           (command.stop || rp.wasMoving || remoteSpeed > 0.16f ||
-                            (rp.ragdollEndedMs && nowMs - rp.ragdollEndedMs < 1500 && nowMs >= rp.nextIdleClearMs))) {
+                           (command.stop || rp.wasMoving || remoteSpeed > 0.16f)) {
                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                     rp.nextIdleClearMs = nowMs + 160;
@@ -3461,7 +3864,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     InvokeNativeVoid(fnShootCoord,rp.nativeHandle,t.x,t.y,t.z,uint32_t(90),uint32_t(1));
                     rp.nextAimMs = nowMs + 100;
                     pendingShots_.erase(shot);
-                } else if ((rp.targetState.moveFlags & PMF_AIMING) && rp.targetState.weaponHash &&
+                } else if (!movingAim && (rp.targetState.moveFlags & PMF_AIMING) && rp.targetState.weaponHash &&
                            !(rp.targetState.moveFlags & (PMF_RAGDOLL | PMF_MELEE | PMF_JUMPING | PMF_FALLING)) &&
                            nowMs >= rp.nextAimMs) {
                     const auto& t = rp.targetState.aimTarget;

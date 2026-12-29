@@ -44,6 +44,13 @@ AddEventHandler('world:in',function(id,kind,model,driver,x,y,z,h,speed,epoch,own
     e.epoch,e.owner,e.time,e.ragdoll=epoch,owner,GetGameTimer(),ragdoll==true
     pool[id]=e
 end)
+RegisterNetEvent('world:motion')
+AddEventHandler('world:motion',function(id,epoch,x,y,z,h,speed,ragdoll)
+    local e=pool[id]
+    if not e or e.owner or e.epoch~=epoch then return end
+    e.x,e.y,e.z,e.h,e.speed=x+0.0,y+0.0,z+0.0,h+0.0,speed+0.0
+    e.time,e.ragdoll=GetGameTimer(),ragdoll==true
+end)
 local function spawn(e,now)
     if now<(e.retry or 0) then return end
     if not e.requested then
@@ -85,6 +92,7 @@ local function spawn(e,now)
     e.requested=nil
 end
 local function update(id,e,now)
+    if e.owner and e.applied==e.epoch and e.next and now<e.next then return end
     if e.handle and (not exists[e.kind](e.handle) or (e.ped and not DoesCharExist(e.ped))) then release(e) end
     if not e.handle then spawn(e,now) end
     local a=e.handle
@@ -99,6 +107,8 @@ local function update(id,e,now)
     end
     if e.applied~=e.epoch then
         e.applied=e.epoch
+        e.report=nil
+        e.next=nil
         if e.kind=='prop' then
             SetObjectCoordinates(a,e.x,e.y,e.z)
             SetObjectHeading(a,e.h)
@@ -129,13 +139,23 @@ local function update(id,e,now)
             local speed=(car and GetCarSpeed or GetCharSpeed)(a)
             if speed then
                 local ragdoll=not car and IsPedRagdoll(a) or false
-                TriggerServerEvent('world:pose',id,e.epoch,x,y,z,h,speed,ragdoll)
+                local previous=e.report
+                -- Keep the simulation lease alive while parked. Compare with
+                -- the last transmitted pose so small movements accumulate.
+                if not previous or now-previous.time>=1000 or
+                    (x-previous.x)^2+(y-previous.y)^2+(z-previous.z)^2>=0.03^2 or
+                    math.abs((h-previous.h+180)%360-180)>=0.5 or
+                    math.abs(speed-previous.speed)>=0.05 or
+                    (speed==0)~=(previous.speed==0) or ragdoll~=previous.ragdoll then
+                    TriggerServerEvent('world:pose',id,e.epoch,x,y,z,h,speed,ragdoll)
+                    e.report={x=x,y=y,z=z,h=h,speed=speed,ragdoll=ragdoll,time=now}
+                end
             end
         end
         return
     end
-    if not car and (e.ragdoll or IsPedRagdoll(a)) then
-        if e.ragdoll and now>=(e.nextRag or 0) then
+    if not car and e.ragdoll then
+        if now>=(e.nextRag or 0) then
             if not IsPedRagdoll(a) then SwitchPedToRagdoll(a,100,750,0,true,true,false) end
             local dx,dy,dz=e.x-x,e.y-y,e.z-z
             local d=math.sqrt(dx*dx+dy*dy+dz*dz)
@@ -150,6 +170,8 @@ local function update(id,e,now)
     elseif e.nextRag then
         SwitchPedToAnimated(a,true)
         e.nextRag=nil
+    elseif not car and IsPedRagdoll(a) then
+        return
     end
     local age=math.max(0,now-e.time)
     local s=age<450 and e.speed or 0.0
@@ -186,7 +208,7 @@ CreateThread(function()
     while true do
         local now=GetGameTimer()
         if not subscribed and now>=nextSubscribe then
-            TriggerServerEvent('world:ready')
+            TriggerServerEvent('world:ready',2)
             nextSubscribe=now+2000
         end
         for id,e in pairs(pool) do update(id,e,now) end

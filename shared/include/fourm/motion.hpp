@@ -184,6 +184,17 @@ inline Vec3 CheckedVelocity(Vec3 raw, Vec3 displacement, float dt, float limit) 
 }
 
 enum class VehicleKind { Unknown, Road, Bike, Boat, Aircraft };
+// Approximate the lateral deflection of a glancing vehicle contact.
+inline Vec3 VehicleHitVelocity(Vec3 velocity, Vec3 offset) {
+    float speed = std::hypot(velocity.x, velocity.y);
+    if (speed < .01f) return {};
+    float nx = -velocity.y / speed, ny = velocity.x / speed;
+    float side = std::clamp((offset.x * nx + offset.y * ny) / 1.5f, -1.f, 1.f);
+    float forward = .55f - .2f * std::abs(side);
+    float deflection = std::min(speed * .3f, 5.f) * side;
+    return {velocity.x * forward + nx * deflection, velocity.y * forward + ny * deflection,
+            std::clamp(speed * .18f + velocity.z * .35f, .35f, 4.f)};
+}
 struct VehicleCommand {
     Vec3 position;
     float forwardSpeed, blend;

@@ -40,6 +40,7 @@ public:
     ~GTAIVAdapter() override;
 
     static void ApplyEarlyPatches();
+    static void RegisterStreamedAssets(const std::string& cacheDir);
     static void Log(const std::string& msg);
 
     GameVersion GetGameVersion() const override { return version_; }

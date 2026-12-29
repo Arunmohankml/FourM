@@ -18,6 +18,26 @@ int main(int argc, char** argv) {
     ClientLuaRuntime runtime(adapter);
     if (!runtime.Init(argv[1])) return 2;
     runtime.SetLocalPlayerInfo(17, "TestLocal");
+    if (argc == 4 && std::string(argv[3]) == "--sprites") {
+        if (!runtime.RunString(R"(
+            drawn, polled = 0, 0
+            CreateThread(function()
+                while true do
+                    DrawSprite(0,0,0,1,1,0,255,255,255,255)
+                    drawn=drawn+1
+                    Wait(0)
+                end
+            end)
+            CreateThread(function()
+                while true do polled=polled+1 Wait(0) end
+            end)
+        )")) return 60;
+        auto start=fourm::UdpSocket::NowMs();
+        for (int i=0;i<120;++i) runtime.Tick(start+i*8);
+        if (!runtime.RunString("assert(drawn==120 and polled==60)")) return 61;
+        std::cout<<"PASS 120 sprite submissions in 120 game ticks"<<std::endl;
+        return 0;
+    }
     if (argc == 4 && std::string(argv[3]) == "--nui") {
         runtime.SetCurrentResource("inventory");
         if (!runtime.RunString(R"(
@@ -87,10 +107,10 @@ int main(int argc, char** argv) {
             local function create() made=made+1 return made end
             local function delete() removed=removed+1 end
             DoesCharExist,DoesVehicleExist,DoesObjectExist=yes,yes,yes
-            IsPedRagdoll=function() return false end
+            IsPedRagdoll=function() return inRagdoll==true end
             rag,animated=0,0
-            SwitchPedToRagdoll=function() rag=rag+1 end
-            SwitchPedToAnimated=function() animated=animated+1 end
+            SwitchPedToRagdoll=function() rag=rag+1 inRagdoll=true end
+            SwitchPedToAnimated=function() animated=animated+1 inRagdoll=false end
             IsModelInCdimage,HasModelLoaded=yes,yes
             IsThisModelAPed=function(m) return m==100 or m==102 end
             IsThisModelACar=function(m) return m==101 end
@@ -112,11 +132,18 @@ int main(int argc, char** argv) {
             runtime.DispatchNetEvent("world:in", R"([3,"prop",103,0,8,0,0,0,0,0,false])");
             runtime.Tick(t+=60);
         }
+        if (!runtime.RunString("worldClock=200")) return 55;
+        runtime.Tick(t+=60);
+        if (poses!=2) return 56;
+        if (!runtime.RunString("worldClock=1100")) return 57;
+        runtime.Tick(t+=60);
+        if (poses!=4) return 58;
         runtime.DispatchNetEvent("world:in", R"([1,"ped",100,0,8,0,0,0,0,2,false])");
         runtime.Tick(t+=60);
-        runtime.DispatchNetEvent("world:in", R"([1,"ped",100,0,8,0,0,0,0,2,false,true])");
+        runtime.DispatchNetEvent("world:motion", R"([1,2,8,0,0,0,0,true])");
+        runtime.DispatchNetEvent("world:motion", R"([1,1,8,0,0,0,0,false])");
         runtime.Tick(t+=60);
-        runtime.DispatchNetEvent("world:in", R"([1,"ped",100,0,8,0,0,0,0,2,false,false])");
+        runtime.DispatchNetEvent("world:motion", R"([1,2,8,0,0,0,0,false])");
         runtime.Tick(t+=60);
         if (!runtime.RunString("assert(rag==1 and animated==1)")) return 23;
         for(int i=1;i<=3;i++) runtime.DispatchNetEvent("world:out","["+std::to_string(i)+"]");

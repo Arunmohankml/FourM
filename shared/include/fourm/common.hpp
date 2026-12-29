@@ -179,6 +179,46 @@ struct VehicleStateSnapshot {
     uint8_t tyreBurstMask = 0;
     uint8_t lockStatus = 0;
     uint16_t flags = VF_NONE;
+    float fuel = 100.0f;
+    float mileage = 0.0f;
+};
+
+struct PedStateSnapshot {
+    uint32_t entityId = INVALID_ENTITY_ID;
+    uint32_t modelHash = 0;
+    uint16_t ownerPlayerId = INVALID_PLAYER_ID;
+    uint32_t authorityEpoch = 0;
+    uint32_t timestampMs = 0;
+    Vec3 position;
+    Vec3 velocity;
+    float heading = 0.0f;
+    float speed = 0.0f;
+    float health = 100.0f;
+    uint16_t moveFlags = PMF_NONE;
+    uint32_t aiTaskId = 0;
+    uint32_t targetEntityId = INVALID_ENTITY_ID;
+    uint32_t weaponHash = 0;
+    uint32_t animGroupHash = 0;
+    uint32_t animNameHash = 0;
+    uint16_t animPhase = 0;
+    bool ragdoll = false;
+    bool dead = false;
+};
+
+struct ObjectStateSnapshot {
+    uint32_t entityId = INVALID_ENTITY_ID;
+    uint32_t modelHash = 0;
+    uint16_t ownerPlayerId = INVALID_PLAYER_ID;
+    uint32_t authorityEpoch = 0;
+    uint32_t timestampMs = 0;
+    Vec3 position;
+    Vec3 rotation;
+    Quat quaternion;
+    Vec3 velocity;
+    Vec3 angularVelocity;
+    float health = 1000.0f;
+    uint32_t attachedToNetId = INVALID_ENTITY_ID;
+    uint8_t dynamicFlags = 0;
 };
 
 inline PlayerStateSnapshot InterpolatePlayerState(const PlayerStateSnapshot& a, const PlayerStateSnapshot& b, float alpha, float extrapSec = 0.0f) {

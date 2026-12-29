@@ -1,6 +1,7 @@
 add_library(fourm_shared STATIC
     src/udp_socket.cpp
     src/reliable_channel.cpp
+    src/replication.cpp
 )
 
 target_include_directories(fourm_shared PUBLIC

@@ -136,7 +136,8 @@ try{
     .map(b=>JSON.parse(b.toString('utf8',20+b.readUInt16LE(16))));
  }
  const incoming=(p,id)=>events(p,'world:in').filter(e=>e[0]===id);
- event(a,6,'world:ready');event(near,3,'world:ready');event(far,3,'world:ready');
+ const motion=(p,id)=>events(p,'world:motion').filter(e=>e[0]===id);
+ event(a,6,'world:ready');event(near,3,'world:ready',2);event(far,3,'world:ready');
  await wait(()=>incoming(a,3).length && incoming(near,3).length,'world subscription');
  for(const id of [1,2,3]){
   assert.equal(incoming(a,id).at(-1)[10],id!==3);
@@ -148,8 +149,9 @@ try{
  event(near,4,'world:pose',1,epoch,10,0,0,0,1);
  event(a,7,'world:pose',1,epoch,900,0,0,0,1);
  event(a,8,'world:pose',1,epoch,8.2,0,0,0,1);
- await wait(()=>incoming(near,1).at(-1)[4]===8.2,'leased ped update');
- assert.equal(incoming(near,1).length,2);
+ await wait(()=>motion(near,1).at(-1)?.[2]===8.2,'leased ped update');
+ assert.deepEqual(motion(near,1).at(-1),[1,epoch,8.2,0,0,0,1,false]);
+ assert.equal(incoming(near,1).length,1);
  far.send(13,1,state(3000,12),2);
  await wait(()=>incoming(far,1).length,'stream-in');
  assert.equal(incoming(far,1).at(-1)[4],8.2);
@@ -185,7 +187,7 @@ try{
    for(const rag of [true,false]){
     await delay(165);
     sendWorld(owner,'world:pose',id,first[9],...first.slice(4,8),0,rag);
-    await wait(()=>incoming(observer,id).at(-1)[11]===rag,'ped ragdoll transition');
+    await wait(()=>(observer===near ? motion(near,id).at(-1)?.[7] : incoming(far,id).at(-1)[11])===rag,'ped ragdoll transition');
    }
   }
  }
@@ -207,10 +209,7 @@ try{
    assert.equal(latest.size,31);
    assert(Math.min(...latest.values())>=14000);
   }
-  const rows=fs.readFileSync(dir+'/logs/fourm_server.log','utf8').split('\n').filter(s=>s.includes('players=32')&&s.includes('tickHz='));
-  console.log(rows.at(-1));
   if(process.env.FOURM_BATCH!=='0')assert(peers.every(p=>p.batches>100));
-  assert(rows.length>0);
   console.log('PASS 32 UDP peers, states received',snapshots.reduce((a,b)=>a+b.length,0));
  }
  // Two simulators with unrelated game clocks, followed by a parked car.
@@ -259,4 +258,10 @@ try{
  server.stdin.end('quit\n');
  if(server.exitCode===null)await Promise.race([new Promise(r=>server.once('exit',r)),delay(1500)]);
  if(server.exitCode===null)server.kill();
+}
+if(process.env.FOURM_LOAD==='1'){
+ // The server flushes informational diagnostics when it closes its log.
+ const rows=fs.readFileSync(dir+'/logs/fourm_server.log','utf8').split('\n').filter(s=>s.includes('players=32')&&s.includes('tickHz='));
+ assert(rows.length>0);
+ console.log(rows.at(-1));
 }
