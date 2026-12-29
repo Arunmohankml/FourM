@@ -1349,6 +1349,8 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 if (fnInAir && InvokeNativeRet<int>(fnInAir, 0, ped) != 0) {
                     snap.moveFlags |= snap.velocity.z < -.3f ? PMF_FALLING : PMF_JUMPING;
+                    localJumpPressedUntilMs_ = 0;
+                    localJumpCooldownUntilMs_ = nowMs + 450;
                 }
                 if (fnDucking && InvokeNativeRet<int>(fnDucking, 0, ped) != 0) {
                     snap.moveFlags |= PMF_CROUCHING;
@@ -1364,25 +1366,31 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     snap.moveFlags |= PMF_FIRING;
                 }
                 if (InvokeNativeRet<int>(ResolveNative(0x3E251ADE), 0, ped)) snap.moveFlags |= PMF_RAGDOLL;
-                if (InvokeNativeRet<int>(ResolveNative(0x68855BE7), 0, ped)) snap.moveFlags |= PMF_MELEE;
                 HWND fgCap = GetForegroundWindow();
                 HWND rootCap = g_gameHwnd ? GetAncestor(g_gameHwnd, GA_ROOT) : nullptr;
                 bool capFgInput = g_gameHwnd && (fgCap == g_gameHwnd || (rootCap && fgCap == rootCap)) &&
                                   !IsInputCaptured() && !nuiMouseActive_ && !scriptMenuActive_ && !menuOpen_;
                 if (!localInCarNow && !localDeadNow && !(snap.moveFlags & (PMF_RAGDOLL | PMF_SWIMMING))) {
                     bool spaceDown = capFgInput && ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
-                    if (spaceDown && !prevSpaceKey_) {
-                        localJumpPressedUntilMs_ = nowMs + 220;
+                    if (spaceDown && !prevSpaceKey_ && nowMs >= localJumpCooldownUntilMs_) {
+                        localJumpPressedUntilMs_ = nowMs + 160;
+                        localJumpCooldownUntilMs_ = nowMs + 600;
                     }
                     prevSpaceKey_ = spaceDown;
                     if (nowMs < localJumpPressedUntilMs_ && !(snap.moveFlags & PMF_FALLING)) {
                         snap.moveFlags |= PMF_JUMPING;
                     }
-                    if (weapon <= 3 && capFgInput && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) {
+                    bool lmbDown = capFgInput && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+                    if (weapon <= 3 && lmbDown && !prevMeleeLmb_) {
+                        localMeleeEdgeUntilMs_ = nowMs + 140;
+                    }
+                    prevMeleeLmb_ = lmbDown;
+                    if (weapon <= 3 && nowMs < localMeleeEdgeUntilMs_) {
                         snap.moveFlags |= PMF_MELEE;
                     }
                 } else {
                     prevSpaceKey_ = false;
+                    prevMeleeLmb_ = false;
                 }
                 auto playing = ResolveNative(0x673E4CD2);
                 auto captureClip = [&](const ScriptClip& c) {
@@ -1397,7 +1405,12 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (weapon <= 3 && !(snap.moveFlags & (PMF_RAGDOLL | PMF_DEAD | PMF_SWIMMING))) {
                     auto group = weapon == 0 ? ClipKey("melee_player_unarmed") :
                         weapon == 3 ? ClipKey("melee_knife_core") : ClipKey("melee_baseball_core");
-                    for (const auto& c : strikes) if (c.groupKey == group && captureClip(c)) break;
+                    for (const auto& c : strikes) {
+                        if (c.groupKey == group && captureClip(c)) {
+                            snap.moveFlags |= PMF_MELEE;
+                            break;
+                        }
+                    }
                 }
                 // A standing jump starts with a planted-feet animation before IS_CHAR_IN_AIR.
                 if (!(snap.moveFlags & (PMF_RAGDOLL | PMF_DEAD | PMF_SWIMMING | PMF_FALLING))) {
@@ -1413,6 +1426,9 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     if (captureClip(task) && !FindClip(snap)) {
                         snap.scriptGroup = scriptGroup_;
                         snap.scriptAnim = scriptAnim_;
+                    } else if (!InvokeNativeRet<int>(playing, 0, ped, scriptGroup_.c_str(), scriptAnim_.c_str())) {
+                        scriptGroup_.clear();
+                        scriptAnim_.clear();
                     }
                 }
                 if (!snap.animNameHash)
@@ -2075,7 +2091,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             float groundZ = rp.targetState.position.z - 1.0f;
 
             bool strikeHit = IsStrike(rp.targetState) && FindClip(rp.targetState);
-            bool meleeFallback = !strikeHit && ((rp.targetState.moveFlags & PMF_MELEE) != 0);
+            bool meleeFallback = !strikeHit && ((rp.targetState.moveFlags & PMF_MELEE) != 0) && !rp.wasMeleeActive;
             if (contactPed && (strikeHit || meleeFallback)) {
                 const auto& state = rp.targetState;
                 Vec3 delta = contactPos - state.position;
@@ -2303,7 +2319,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (command.jump && fnTaskJump && !pedInAirNow && nowMs >= rp.nextJumpTryMs) {
                     if (rp.wasMoving && fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(1));
-                    rp.nextJumpTryMs = nowMs + 350;
+                    rp.nextJumpTryMs = nowMs + 750;
                     rp.wasMoving = false;
                 } else if (pedInAirNow && fnTaskJump) {
                     InvokeNativeVoid(fnTaskJump, rp.nativeHandle, uint32_t(0));
@@ -2357,11 +2373,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                         InvokeNativeVoid(ResolveNative(0x65F874DE),clip->group);
                     } else if (!InvokeNativeRet<int>(ResolveNative(0x673E4CD2),0,ped,clip->group,clip->name)) {
                         if (rp.activeClip != clip->nameKey || (!strike && rp.targetState.animPhase < 59000)) {
-                            if (strike) {
-                                InvokeNativeVoid(ResolveNative(0x75533E74),ped,clip->name,clip->group,clip->blend,0,0);
-                            } else {
-                                InvokeNativeVoid(ResolveNative(0x52202E76),ped,clip->name,clip->group,clip->blend,1,0,0,0,-1);
-                            }
+                            // Never force TASK_PLAY_ANIM_NON_INTERRUPTABLE infinite loops:
+                            // TASK_PLAY_ANIM_WITH_FLAGS (0,0) plays one-shots cleanly once,
+                            // and repeats looping dances/idles naturally while the sender's clip stays active.
+                            InvokeNativeVoid(ResolveNative(0x75533E74),ped,clip->name,clip->group,clip->blend,0,0);
                             rp.activeClip = clip->nameKey;
                             rp.strikeStartedMs = strike ? nowMs : 0;
                             rp.nextClipMs = nowMs + (strike ? 60 : 250);
@@ -2373,7 +2388,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                             InvokeNativeVoid(ResolveNative(0x245F424F),ped,clip->group,clip->name,wanted);
                     }
                 }
-                if (!clip && !ragdoll && !command.airborne && (rp.targetState.moveFlags & PMF_MELEE) &&
+                bool meleeNow = (rp.targetState.moveFlags & PMF_MELEE) != 0;
+                bool meleeEdge = meleeNow && !rp.wasMeleeActive;
+                rp.wasMeleeActive = meleeNow;
+                if (!clip && !ragdoll && !command.airborne && meleeEdge &&
                     nowMs >= rp.nextMeleeFallbackMs && rp.targetState.weaponHash <= 3) {
                     const char* mGrp = rp.targetState.weaponHash == 3 ? "melee_knife_core" :
                                        rp.targetState.weaponHash > 0 ? "melee_baseball_core" : "melee_player_unarmed";
@@ -2385,10 +2403,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                         InvokeNativeVoid(ResolveNative(0x65F874DE), mGrp);
                     } else {
                         InvokeNativeVoid(ResolveNative(0x75533E74), rp.nativeHandle, mName, mGrp, 8.0f, 0, 0);
-                        rp.nextMeleeFallbackMs = nowMs + 380;
+                        rp.nextMeleeFallbackMs = nowMs + 320;
                     }
                 }
-                bool meleePlaying = ((rp.targetState.moveFlags & PMF_MELEE) != 0) && (nowMs < rp.nextMeleeFallbackMs);
+                bool meleePlaying = (nowMs < rp.nextMeleeFallbackMs);
                 if (!clip && !meleePlaying && !command.jump && !command.airborne && command.move && fnGoStraight) {
                     InvokeNativeVoid(fnGoStraight,rp.nativeHandle,command.destination.x,command.destination.y,
                                      groundZ,command.mode,uint32_t(900));

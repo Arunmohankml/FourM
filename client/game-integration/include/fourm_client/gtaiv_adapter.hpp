@@ -129,6 +129,7 @@ private:
         uint64_t exitHoldUntilMs = 0;
         uint64_t nextJumpTryMs = 0;
         bool meleeToggle = false;
+        bool wasMeleeActive = false;
         uint32_t lastAmmo = 0;
         uint16_t lastClipAmmo = 0xffff;
         uint64_t nextRagdollMs = 0;
@@ -250,6 +251,9 @@ private:
     bool dryAimForced_ = false;
     bool prevSpaceKey_ = false;
     uint64_t localJumpPressedUntilMs_ = 0;
+    uint64_t localJumpCooldownUntilMs_ = 0;
+    bool prevMeleeLmb_ = false;
+    uint64_t localMeleeEdgeUntilMs_ = 0;
 };
 
 } // namespace fourm::client

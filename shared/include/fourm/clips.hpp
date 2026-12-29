@@ -73,6 +73,7 @@ struct ActionCapture {
     uint64_t strikeUntil = 0, jumpUntil = 0, ragdollUntil = 0;
     uint32_t strikeGroup = 0, strikeName = 0, strikeWeapon = 0;
     uint16_t strikePhase = 0;
+    bool prevAir = false;
     void Update(PlayerStateSnapshot& p, uint64_t now) {
         if (p.moveFlags & (PMF_DEAD | PMF_SWIMMING | PMF_IN_VEHICLE) || p.health <= 0) {
             *this = {};
@@ -82,10 +83,13 @@ struct ActionCapture {
         if (now < ragdollUntil) {
             p.moveFlags |= PMF_RAGDOLL;
             strikeUntil = jumpUntil = 0;
+            prevAir = false;
             return;
         }
-        if (p.moveFlags & PMF_JUMPING) jumpUntil = now + 220;
-        if (now < jumpUntil && !(p.moveFlags & PMF_FALLING)) p.moveFlags |= PMF_JUMPING;
+        bool rawAir = (p.moveFlags & (PMF_JUMPING | PMF_FALLING)) != 0;
+        if ((p.moveFlags & PMF_JUMPING) && !prevAir) jumpUntil = now + 150;
+        prevAir = rawAir;
+        if (now < jumpUntil && !(p.moveFlags & PMF_FALLING) && !rawAir) p.moveFlags |= PMF_JUMPING;
         if (p.moveFlags & (PMF_JUMPING | PMF_FALLING)) {
             strikeUntil = 0;
             return;
