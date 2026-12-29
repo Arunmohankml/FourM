@@ -155,6 +155,8 @@ private:
         uint64_t enteringHoldUntilMs = 0;
         uint64_t exitHoldUntilMs = 0;
         uint64_t nextJumpTryMs = 0;
+        uint64_t standingJumpStartedMs = 0;
+        bool standingJumpPlayedFallback = false;
         bool meleeToggle = false;
         bool wasMeleeActive = false;
         uint64_t lastHitSentMs = 0;
@@ -201,6 +203,8 @@ private:
         uint8_t lastTyreBurstMask = 0;
         uint8_t lastLockStatus = 0;
         uint16_t lastFlags = VF_NONE;
+        uint64_t nextHornMs = 0;
+        float lastSteerAngle = 0.0f;
         VehicleStateSnapshot targetState;
     };
 
@@ -342,6 +346,10 @@ private:
     uint64_t pendingPassUntilMs_ = 0;
     bool prevFKey_ = false;
     uint64_t fKeyProtectUntilMs_ = 0;
+    uint32_t localEnteringVehHandle_ = 0;
+    bool localHeadlightsOn_ = false;
+    bool prevHKey_ = false;
+    uint32_t lastHeadlightCar_ = 0;
 
     // GTA V-style 0-ammo weapon persistence + dry-fire aim/sound state
     bool prevDryLmb_ = false;
