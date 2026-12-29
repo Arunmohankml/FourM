@@ -508,6 +508,31 @@ static uintptr_t g_renderPhaseSkip = 0;
 static uintptr_t g_addrMenuActive2 = 0;
 static uintptr_t g_addrMenuPageId  = 0;
 static uintptr_t g_menuBgCont      = 0;
+static uintptr_t g_addrGetEncInt   = 0;
+
+static int __fastcall Hooked_GetTotalAmmoKeepFirearm(uintptr_t totalAmmoPtr, uintptr_t /*unusedEdx*/) {
+    using GetEncIntFn = int(__thiscall*)(uintptr_t);
+    if (!g_addrGetEncInt || !totalAmmoPtr) return 0;
+    int ammo = reinterpret_cast<GetEncIntFn>(g_addrGetEncInt)(totalAmmoPtr);
+    if (ammo > 0) return ammo;
+
+    // totalAmmoPtr points to CWeapon + 0x60 (m_nType at CWeapon + 0x18).
+    const uintptr_t weaponPtr = totalAmmoPtr - 0x60;
+    const uint32_t weaponId = *reinterpret_cast<const uint32_t*>(weaponPtr + 0x18);
+    if (g_gtaBase && weaponId < 0x3C) {
+        using GetWeaponInfoFn = const uint8_t*(__cdecl*)(int);
+        const uint8_t* info = reinterpret_cast<GetWeaponInfoFn>(g_gtaBase + 0x524E80)(static_cast<int>(weaponId));
+        if (info) {
+            const int32_t slot = *reinterpret_cast<const int32_t*>(info + 4);
+            // Keep firearms (slots 2..7: handgun, shotgun, SMG, rifle, sniper, heavy);
+            // leave throwables (slot 8: grenade/molotov) and melee (slot 1) on normal engine rules.
+            if (slot >= 2 && slot <= 7) {
+                return 1;
+            }
+        }
+    }
+    return ammo;
+}
 
 static void __declspec(naked) Hooked_RenderPhaseMenuCheck() {
     __asm {
@@ -1346,6 +1371,54 @@ void GTAIVAdapter::ApplyEarlyPatches() {
         pPrevEmpty[0] = 0xEB;
         VirtualProtect(pPrevEmpty, 2, oldProt, &oldProt);
     }
+    // Keep 0-ammo firearms equipped & holstered cleanly instead of auto-unequipping/throwing or
+    // detaching CObjects mid-air during weapon scroll:
+    g_addrGetEncInt = base + 0x047370;
+    auto patchAmmoKeepCall = [&](uintptr_t callRva, uint8_t b3, uint8_t b2, uint8_t b1) -> bool {
+        auto* p = reinterpret_cast<uint8_t*>(base + callRva);
+        if (p[-3] != b3 || p[-2] != b2 || p[-1] != b1 || p[0] != 0xE8) return false;
+        int32_t origRel = 0;
+        std::memcpy(&origRel, p + 1, 4);
+        const uintptr_t origTarget = reinterpret_cast<uintptr_t>(p + 5) + static_cast<intptr_t>(origRel);
+        if (origTarget != g_addrGetEncInt) return false;
+        DWORD prot = 0;
+        if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &prot)) return false;
+        int32_t newRel = static_cast<int32_t>(
+            reinterpret_cast<intptr_t>(&Hooked_GetTotalAmmoKeepFirearm) -
+            static_cast<intptr_t>(reinterpret_cast<uintptr_t>(p) + 5));
+        std::memcpy(p + 1, &newRel, 4);
+        VirtualProtect(p, 5, prot, &prot);
+        return true;
+    };
+    int emptyWeaponPatches = 0;
+    if (patchAmmoKeepCall(0x006619A1, 0x83, 0xC1, 0x60)) ++emptyWeaponPatches; // CTaskComplexGun out-of-ammo unequip/abort
+    if (patchAmmoKeepCall(0x00680B7D, 0x8D, 0x48, 0x60)) ++emptyWeaponPatches; // CPed weapon usability check -> SelectSlot(9)
+    if (patchAmmoKeepCall(0x00694851, 0x8D, 0x4F, 0x60)) ++emptyWeaponPatches; // CTaskSimpleGun::ProcessPed case 20 -> SelectSlot(7)
+    if (patchAmmoKeepCall(0x0069A010, 0x8D, 0x4D, 0x60)) ++emptyWeaponPatches; // CTaskComplexCombat 0x3ED -> SelectSlot(9)
+
+    // CTaskSimpleSwapWeapon::MakeAbortable (0x6A691C): always holster via 0x5ABF00 -> DestroyWeaponObj
+    // instead of calling 0x5AB940 DropWeapon (which leaves detached CObject guns floating in air).
+    auto* pSwapAbort = reinterpret_cast<uint8_t*>(base + 0x006A691C);
+    if (pSwapAbort[-2] == 0x85 && pSwapAbort[-1] == 0xC0 &&
+        pSwapAbort[0] == 0x75 && pSwapAbort[1] == 0x10 &&
+        pSwapAbort[2] == 0x83 && pSwapAbort[3] == 0xFB && pSwapAbort[4] == 0x01 &&
+        VirtualProtect(pSwapAbort, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        *pSwapAbort = 0xEB;
+        VirtualProtect(pSwapAbort, 1, oldProt, &oldProt);
+        ++emptyWeaponPatches;
+    }
+    // CTaskSimpleSwapWeapon anim selector (0x6A6D8B): play normal holster clip (0xCD/0xCE) instead of
+    // empty-drop clip (0xCF/0xD0) so anim events clean up via 0x5ABF00 instead of 0x5AB940 DropWeapon.
+    auto* pSwapAnim = reinterpret_cast<uint8_t*>(base + 0x006A6D8B);
+    if (pSwapAnim[-4] == 0x85 && pSwapAnim[-3] == 0xC0 &&
+        pSwapAnim[-2] == 0x8B && pSwapAnim[-1] == 0xCF &&
+        pSwapAnim[0] == 0x75 && pSwapAnim[1] == 0x12 &&
+        VirtualProtect(pSwapAnim, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        *pSwapAnim = 0xEB;
+        VirtualProtect(pSwapAnim, 1, oldProt, &oldProt);
+        ++emptyWeaponPatches;
+    }
+    AdapterLog("[Adapter] Applied " + std::to_string(emptyWeaponPatches) + "/6 0-ammo firearm hold & swap cleanup patches");
 
     // Prevent crashes on player connect (ped intelligence & vehicle crash fixes from IVMultiplayer)
     if (*reinterpret_cast<uint8_t*>(base + 0x415380) == 0x8B) InstallRelJmp(base + 0x415380, base + 0x4153D4);
