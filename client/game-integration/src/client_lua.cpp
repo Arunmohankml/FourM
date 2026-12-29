@@ -126,6 +126,22 @@ static void RefreshFrameKeyEdges(bool allowInput) {
     }
 }
 
+static uint32_t JenkinsHashLower(const char* s) {
+    uint32_t hash = 0;
+    if (s) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+            unsigned char c = (*p >= 'A' && *p <= 'Z') ? static_cast<unsigned char>(*p + 32) : *p;
+            hash += c;
+            hash += (hash << 10);
+            hash ^= (hash >> 6);
+        }
+        hash += (hash << 3);
+        hash ^= (hash >> 11);
+        hash += (hash << 15);
+    }
+    return hash;
+}
+
 int Lua_InvokeNative(lua_State* L) {
     uint32_t hash = static_cast<uint32_t>(luaL_checkinteger(L, 1));
     auto* clr = GetCLR(L);
@@ -152,7 +168,47 @@ int Lua_InvokeNative(lua_State* L) {
         lua_pushinteger(L, ms < 0 ? 0 : ms);
         return lua_yield(L, 1);
     }
-    if (hash == 0x232F1A85) { // ChangePlayerModel - crashes GTA IV 1.0.7.0
+    if (hash == 0x232F1A85) { // ChangePlayerModel(playerIndex, model) - validate & guard before native call
+        if (lua_gettop(L) < 3) return 0;
+        uint32_t modelHash = 0;
+        if (lua_type(L, 3) == LUA_TSTRING) modelHash = JenkinsHashLower(lua_tostring(L, 3));
+        else if (lua_isnumber(L, 3)) modelHash = static_cast<uint32_t>(lua_tointeger(L, 3));
+        if (!modelHash || modelHash == 0x6F0783F5u) return 0; // Block invalid or Niko SP model
+        uint32_t ped = clr->Adapter().GetLocalPedHandle();
+        if (!ped) return 0;
+        auto callCheck1 = [&](uint32_t nh, uint32_t arg0) -> int {
+            auto nfn = clr->Adapter().ResolveNative(nh);
+            if (!nfn) return 0;
+            uint32_t rb[4] = {}, a[1] = {arg0};
+            NativeCallContext c{}; c.returnVal = rb; c.argCount = 1; c.args = a;
+            DWORD sc = 0;
+            return (SafeCallNative(nfn, &c, sc) && rb[0] != 0) ? 1 : 0;
+        };
+        if (callCheck1(0x71184DA3, ped)) return 0; // Do not swap while inside a vehicle
+        if (!callCheck1(0x771C2838, modelHash) || !callCheck1(0x0E2438E5, modelHash)) return 0;
+        if (!callCheck1(0x4E61480A, modelHash)) {
+            if (auto fnReq = clr->Adapter().ResolveNative(0x502B5185)) {
+                uint32_t rb[4] = {}, a[1] = {modelHash};
+                NativeCallContext c{}; c.returnVal = rb; c.argCount = 1; c.args = a;
+                DWORD sc = 0; SafeCallNative(fnReq, &c, sc);
+            }
+            return 0;
+        }
+        if (auto fnChange = clr->Adapter().ResolveNative(0x232F1A85)) {
+            uint32_t rb[4] = {}, a[2] = {0u, modelHash};
+            NativeCallContext c{}; c.returnVal = rb; c.argCount = 2; c.args = a;
+            DWORD sc = 0;
+            if (SafeCallNative(fnChange, &c, sc)) {
+                uint32_t newPed = clr->Adapter().GetLocalPedHandle();
+                if (newPed) {
+                    if (auto fnDef = clr->Adapter().ResolveNative(0x4FB30DB6)) {
+                        uint32_t drb[4] = {}, da[1] = {newPed};
+                        NativeCallContext dc{}; dc.returnVal = drb; dc.argCount = 1; dc.args = da;
+                        DWORD dsc = 0; SafeCallNative(fnDef, &dc, dsc);
+                    }
+                }
+            }
+        }
         return 0;
     }
     if (hash == 0x4E68316C || hash == 0x65DE621C || hash == 0x42D250A7) {
@@ -434,7 +490,14 @@ int Lua_InvokeNative(lua_State* L) {
             }
         } else if (t == LUA_TSTRING) {
             const char* s = lua_tostring(L, i);
-            rawArgs[argIdx++] = reinterpret_cast<uint32_t>(s);
+            bool isModelArg = ((hash == 0x502B5185 || hash == 0x4E61480A || hash == 0x771C2838 ||
+                                hash == 0x0E2438E5 || hash == 0x00FA0E33) && argIdx == 0) ||
+                              (hash == 0x6C403ACC && argIdx == 1);
+            if (isModelArg && s) {
+                rawArgs[argIdx++] = JenkinsHashLower(s);
+            } else {
+                rawArgs[argIdx++] = reinterpret_cast<uint32_t>(s);
+            }
         } else {
             rawArgs[argIdx++] = 0;
         }

@@ -3,6 +3,7 @@
 #include "fourm_client/game_adapter.hpp"
 #include "fourm/motion.hpp"
 #include "fourm/clips.hpp"
+#include "fourm/model_requests.hpp"
 #include <functional>
 #include <deque>
 #include <mutex>
@@ -193,6 +194,8 @@ private:
     bool InstallHooks();
     uintptr_t FindPattern(const uint8_t* pattern, const char* mask) const;
     bool RequestAndCheckModel(uint32_t modelHash);
+    ModelRequests modelRequests_;
+    bool coalesceModelRequests_ = true;
     friend class ClientLuaRuntime;
 
     GameVersion version_ = GameVersion::Unknown;
@@ -263,6 +266,8 @@ private:
     Vec3 prevLocalVehRot_{};
     bool hasPrevLocalVehRot_ = false;
     bool localModelApplied_ = false;
+    uint64_t nextLocalModelTryMs_ = 0;
+    int localModelAttempts_ = 0;
 
     std::deque<PendingShot> localShots_;
     uint64_t lastLocalShotMs_ = 0;

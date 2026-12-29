@@ -668,7 +668,17 @@ static void TestImpairment() {
     }
 }
 
+#include "fourm/model_requests.hpp"
 int main() {
+    fourm::ModelRequests requests;
+    unsigned calls = 0;
+    for (unsigned frame=0; frame<60; ++frame)
+        for (unsigned entity=0; entity<32; ++entity)
+            calls += requests.Due(100 + entity%4,frame * 1000/60);
+    if (calls != 20) return 61;
+    requests.Loaded(100);
+    if (!requests.Due(100,990) || requests.Due(100,991)) return 62;
+    std::cout << "[Core] 32 entities, four pending models, 60 frames: 1920 requests -> " << calls << "\n";
     TestImpairment();
     TestSerializerAndValidation();
     TestReliablePeerAndInterpolator();

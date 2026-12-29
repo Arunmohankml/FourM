@@ -471,12 +471,16 @@ constexpr uint32_t HASH_HAS_CHAR_DAMAGED_WEP    = 0x6DB26E07;
 constexpr uint32_t HASH_CLEAR_LAST_DAMAGE_ENT   = 0x0AB9317B;
 constexpr uint32_t HASH_CLEAR_LAST_WEP_DMG      = 0x718508B4;
 constexpr uint32_t HASH_IS_CHAR_TOUCHING_VEH    = 0x307A4B8E;
-constexpr uint32_t HASH_SET_CAR_DENSITY_MULT    = 0x0AA73A12;
+constexpr uint32_t HASH_SET_CAR_DENSITY_MULT     = 0x0AA73A12;
 constexpr uint32_t HASH_SET_RAND_CAR_DENSITY    = 0x073505E0;
 constexpr uint32_t HASH_SET_PARKED_CAR_DENSITY  = 0x010C7044;
 constexpr uint32_t HASH_SET_PED_DENSITY_MULT    = 0x540F2DF7;
 constexpr uint32_t HASH_SET_SCEN_PED_DENSITY    = 0x3F0022F7;
 constexpr uint32_t HASH_SWITCH_AMBIENT_PLANES   = 0x4E637988;
+constexpr uint32_t HASH_MODEL_PLAYER_SP         = 0x6F0783F5;
+constexpr uint32_t HASH_GET_CHAR_MODEL          = 0x0A3D60CE;
+constexpr uint32_t HASH_IS_CHAR_MODEL           = 0x6C403ACC;
+constexpr uint32_t HASH_MARK_MODEL_NO_LONG      = 0x00FA0E33;
 
 static const char* g_syncPhase = "idle";
 
@@ -757,9 +761,20 @@ NativeHandlerFn GTAIVAdapter::ResolveNative(uint32_t hash) {
     return fn;
 }
 
+static bool MatchesInstalled1070(HMODULE module) {
+    if (!module) return false;
+    auto base = reinterpret_cast<const uint8_t*>(module);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0xf00) return false;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    return nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+           nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+           nt->FileHeader.TimeDateStamp == 0x4bd9efbe && nt->OptionalHeader.SizeOfImage == 0x1851000;
+}
+
 void GTAIVAdapter::ApplyEarlyPatches() {
     HMODULE hMod = GetModuleHandleW(nullptr);
-    if (!hMod) return;
+    if (!MatchesInstalled1070(hMod)) return;
     uintptr_t base = reinterpret_cast<uintptr_t>(hMod);
 
     wchar_t exeName[MAX_PATH] = {};
@@ -1094,6 +1109,13 @@ bool GTAIVAdapter::InstallHooks() {
 bool GTAIVAdapter::Initialize() {
     if (initialized_) return true;
     DetectVersion();
+    if (version_ != GameVersion::IV_1070 || !MatchesInstalled1070(GetModuleHandleW(nullptr))) {
+        AdapterLog("[Core] Unsupported executable for the current hook map");
+        return false;
+    }
+    wchar_t switchValue[2]{};
+    coalesceModelRequests_ = !(GetEnvironmentVariableW(L"FOURM_COALESCE_MODEL_REQUESTS",switchValue,2)==1 &&
+                               switchValue[0]==L'0');
     if (!InstallHooks()) return false;
     initialized_ = true;
     PushNotification("FourM Client initialized (" + GetGameVersionString() + ")");
@@ -1128,13 +1150,11 @@ bool GTAIVAdapter::RequestAndCheckModel(uint32_t modelHash) {
     auto fnReq = ResolveNative(HASH_REQUEST_MODEL);
     auto fnHas = ResolveNative(HASH_HAS_MODEL_LOADED);
     if (!fnReq || !fnHas) return false;
-    if (InvokeNativeRet<int>(fnHas, 0, modelHash) != 0) return true;
-    static std::unordered_set<uint32_t> s_reqLogged;
-    if (s_reqLogged.insert(modelHash).second) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "[Model] Requesting model 0x%08X...", modelHash);
-        AdapterLog(buf);
+    if (InvokeNativeRet<int>(fnHas, 0, modelHash) != 0) {
+        modelRequests_.Loaded(modelHash);
+        return true;
     }
+    if (coalesceModelRequests_ && !modelRequests_.Due(modelHash,UdpSocket::NowMs())) return false;
     InvokeNativeVoid(fnReq, modelHash);
     bool loaded = (InvokeNativeRet<int>(fnHas, 0, modelHash) != 0);
     if (loaded) {
@@ -1250,10 +1270,64 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         uint32_t ped = 0;
         if (fnGetPlayerChar && fnGetCoords) {
             InvokeNativeVoid(fnGetPlayerChar, uint32_t(0), reinterpret_cast<uint32_t>(&ped));
-            if (charExists(ped) && !localModelApplied_) {
-                localModelApplied_ = true;
-                if (fnDefVar) InvokeNativeVoid(fnDefVar, ped);
-                AdapterLog("[Adapter] Local player ped ready (skipping unsafe CHANGE_PLAYER_MODEL on 1.0.7.0)");
+            uint64_t nowModelMs = UdpSocket::NowMs();
+            if (!preloadStandby_.load() && charExists(ped) && !localModelApplied_ &&
+                nowModelMs >= nextLocalModelTryMs_ && localModelAttempts_ < 8) {
+                auto fnIsCharModel = ResolveNative(HASH_IS_CHAR_MODEL);
+                auto fnChangeModel = ResolveNative(HASH_CHANGE_PLAYER_MODEL);
+                bool inCarQuick = (fnInAnyCar && InvokeNativeRet<int>(fnInAnyCar, 0, ped) != 0);
+                bool isNiko = !fnIsCharModel || (InvokeNativeRet<int>(fnIsCharModel, 0, ped, HASH_MODEL_PLAYER_SP) != 0);
+                bool alreadyMp = fnIsCharModel && (InvokeNativeRet<int>(fnIsCharModel, 0, ped, DEFAULT_MP_PED_MODEL) != 0);
+                if (!isNiko || alreadyMp) {
+                    if (fnDefVar) InvokeNativeVoid(fnDefVar, ped);
+                    localModelApplied_ = true;
+                    AdapterLog("[Adapter] Local player ped ready with multiplayer model");
+                } else if (!inCarQuick && fnChangeModel) {
+                    if (RequestAndCheckModel(DEFAULT_MP_PED_MODEL)) {
+                        nextLocalModelTryMs_ = nowModelMs + 500;
+                        ++localModelAttempts_;
+                        int savedHp = 100;
+                        uint32_t savedArm = 0, savedWep = 0, savedAmmo = 0;
+                        if (fnGetHealth) InvokeNativeVoid(fnGetHealth, ped, reinterpret_cast<uint32_t>(&savedHp));
+                        if (fnGetArmour) InvokeNativeVoid(fnGetArmour, ped, reinterpret_cast<uint32_t>(&savedArm));
+                        if (fnGetWeapon) InvokeNativeVoid(fnGetWeapon, ped, reinterpret_cast<uint32_t>(&savedWep));
+                        if (fnGetAmmo && savedWep != 0) InvokeNativeVoid(fnGetAmmo, ped, savedWep, reinterpret_cast<uint32_t>(&savedAmmo));
+                        if (auto fnClr = ResolveNative(HASH_CLEAR_CHAR_TASKS)) InvokeNativeVoid(fnClr, ped);
+
+                        bool callOk = InvokeNativeVoid(fnChangeModel, uint32_t(0), DEFAULT_MP_PED_MODEL);
+                        uint32_t newPed = 0;
+                        InvokeNativeVoid(fnGetPlayerChar, uint32_t(0), reinterpret_cast<uint32_t>(&newPed));
+                        if (charExists(newPed)) ped = newPed;
+
+                        bool switched = callOk && (!fnIsCharModel || InvokeNativeRet<int>(fnIsCharModel, 0, ped, HASH_MODEL_PLAYER_SP) == 0);
+                        if (switched) {
+                            if (fnDefVar) InvokeNativeVoid(fnDefVar, ped);
+                            if (auto fnSetHp = ResolveNative(HASH_SET_CHAR_HEALTH)) {
+                                InvokeNativeVoid(fnSetHp, ped, std::max(savedHp, 100));
+                            }
+                            if (savedArm > 0) {
+                                if (auto fnAddArm = ResolveNative(HASH_ADD_ARMOUR_TO_CHAR)) {
+                                    InvokeNativeVoid(fnAddArm, ped, savedArm);
+                                }
+                            }
+                            if (savedWep != 0) {
+                                if (auto fnGive = ResolveNative(HASH_GIVE_WEAPON_TO_CHAR)) {
+                                    InvokeNativeVoid(fnGive, ped, savedWep, savedAmmo, uint32_t(1));
+                                }
+                                if (auto fnSetW = ResolveNative(HASH_SET_CURRENT_WEAPON)) {
+                                    InvokeNativeVoid(fnSetW, ped, savedWep, uint32_t(1));
+                                }
+                            }
+                            if (auto fnMarkNo = ResolveNative(HASH_MARK_MODEL_NO_LONG)) {
+                                InvokeNativeVoid(fnMarkNo, DEFAULT_MP_PED_MODEL);
+                            }
+                            localModelApplied_ = true;
+                            AdapterLog("[Adapter] Switched local player ped from Niko to M_Y_MULTIPLAYER (0x879495E2)");
+                        } else {
+                            AdapterLog("[Adapter] CHANGE_PLAYER_MODEL pending/retry attempt=" + std::to_string(localModelAttempts_));
+                        }
+                    }
+                }
             }
             if (charExists(ped)) {
                 uint64_t nowMs = UdpSocket::NowMs();
@@ -1391,7 +1465,11 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 lastObservedLocalHp_ = hp;
                 snap.health = static_cast<float>(hp);
                 snap.armor = static_cast<float>(armour);
-                snap.modelHash = DEFAULT_MP_PED_MODEL;
+                uint32_t localModel = 0;
+                if (auto fnGetModel = ResolveNative(HASH_GET_CHAR_MODEL)) {
+                    InvokeNativeVoid(fnGetModel, ped, reinterpret_cast<uint32_t>(&localModel));
+                }
+                snap.modelHash = (localModel && localModel != HASH_MODEL_PLAYER_SP) ? localModel : DEFAULT_MP_PED_MODEL;
                 snap.weaponHash = weapon;
                 uint32_t clipAmmo = 0;
                 if (weapon && InvokeNativeRet<int>(ResolveNative(0x612C748F),0,ped,weapon,&clipAmmo)
