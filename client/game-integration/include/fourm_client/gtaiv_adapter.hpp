@@ -204,6 +204,8 @@ private:
         uint8_t lastLockStatus = 0;
         uint16_t lastFlags = VF_NONE;
         uint64_t nextHornMs = 0;
+        uint64_t nextBurnoutMs = 0;
+        bool wasBurnout = false;
         float lastSteerAngle = 0.0f;
         VehicleStateSnapshot targetState;
     };

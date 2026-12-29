@@ -860,6 +860,8 @@ constexpr uint32_t HASH_START_CAR_FIRE           = 0x3D703ED7;
 constexpr uint32_t HASH_EXTINGUISH_CAR_FIRE      = 0x63A40F58;
 constexpr uint32_t HASH_FIX_CAR                  = 0x3D562F78;
 constexpr uint32_t HASH_SET_VEHICLE_STEER_BIAS   = 0x091D1480;
+constexpr uint32_t HASH_SET_CAR_ALWAYS_SKIDS     = 0x0B9F0356;
+constexpr uint32_t HASH_TASK_CAR_TEMP_ACTION     = 0x11612815;
 constexpr uint32_t HASH_HAS_CHAR_DAMAGED_WEP    = 0x6DB26E07;
 constexpr uint32_t HASH_CLEAR_LAST_DAMAGE_ENT   = 0x0AB9317B;
 constexpr uint32_t HASH_CLEAR_LAST_WEP_DMG      = 0x718508B4;
@@ -1023,10 +1025,17 @@ static void ReadFullVehicleSnapshot(GTAIVAdapter& adapter, uint32_t carHandle, u
     if (gtaBase) {
         uintptr_t vehPtr = GetVehiclePtr1070(gtaBase, carHandle);
         if (vehPtr) {
-            float steer = *reinterpret_cast<const float*>(vehPtr + 0x10C4);
+            float steer = *reinterpret_cast<const float*>(vehPtr + 0x10C8);
+            if (!std::isfinite(steer) || std::abs(steer) < 0.001f) {
+                steer = *reinterpret_cast<const float*>(vehPtr + 0x10C4);
+            }
             if (std::isfinite(steer)) {
                 out.steeringAngle = std::clamp(steer, -1.0f, 1.0f);
             }
+            float gas = *reinterpret_cast<const float*>(vehPtr + 0x10D8);
+            float brk = *reinterpret_cast<const float*>(vehPtr + 0x10CC);
+            if (std::isfinite(gas)) out.throttle = std::clamp(gas, -1.0f, 1.0f);
+            if (std::isfinite(brk)) out.brake = std::clamp(brk, 0.0f, 1.0f);
             uint8_t lightForce = *reinterpret_cast<const uint8_t*>(vehPtr + 0x1112) & 0x3u;
             if (lightForce == 2) {
                 flags |= VF_LIGHTS_ON;
@@ -3206,9 +3215,50 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (version_ == GameVersion::IV_1070 && baseAddr_) {
                     if (uintptr_t vehPtr = GetVehiclePtr1070(baseAddr_, h)) {
                         *reinterpret_cast<float*>(vehPtr + 0x10C4) = clampedSteer;
+                        *reinterpret_cast<float*>(vehPtr + 0x10C8) = clampedSteer;
                     }
                 }
                 vh.lastSteerAngle = clampedSteer;
+            }
+            if (version_ == GameVersion::IV_1070 && baseAddr_) {
+                if (uintptr_t vehPtr = GetVehiclePtr1070(baseAddr_, h)) {
+                    if (std::isfinite(ts.throttle)) {
+                        *reinterpret_cast<float*>(vehPtr + 0x10D8) = std::clamp(ts.throttle, -1.0f, 1.0f);
+                    }
+                    if (std::isfinite(ts.brake)) {
+                        *reinterpret_cast<float*>(vehPtr + 0x10CC) = std::clamp(ts.brake, 0.0f, 1.0f);
+                    }
+                }
+            }
+            bool burnout = (ts.throttle > 0.25f && ts.brake > 0.25f && ts.velocity.Length() < 8.0f);
+            if (burnout != vh.wasBurnout) {
+                vh.wasBurnout = burnout;
+                if (auto fnSkids = ResolveNative(HASH_SET_CAR_ALWAYS_SKIDS)) {
+                    InvokeNativeVoid(fnSkids, h, uint32_t(burnout ? 1 : 0));
+                }
+                if (!burnout) {
+                    uint32_t drv = 0;
+                    if (auto fnDrv = ResolveNative(HASH_GET_DRIVER_OF_CAR)) {
+                        InvokeNativeVoid(fnDrv, h, reinterpret_cast<uint32_t>(&drv));
+                    }
+                    if (drv) {
+                        if (auto fnClr = ResolveNative(HASH_CLEAR_CHAR_TASKS)) {
+                            InvokeNativeVoid(fnClr, drv);
+                        }
+                    }
+                }
+            }
+            if (burnout && now >= vh.nextBurnoutMs) {
+                uint32_t drv = 0;
+                if (auto fnDrv = ResolveNative(HASH_GET_DRIVER_OF_CAR)) {
+                    InvokeNativeVoid(fnDrv, h, reinterpret_cast<uint32_t>(&drv));
+                }
+                if (drv) {
+                    if (auto fnTempAct = ResolveNative(HASH_TASK_CAR_TEMP_ACTION)) {
+                        InvokeNativeVoid(fnTempAct, drv, h, uint32_t(30), uint32_t(150));
+                    }
+                }
+                vh.nextBurnoutMs = now + 100;
             }
             if (!vh.colorsApplied ||
                 vh.lastColors[0] != ts.colorPrimary || vh.lastColors[1] != ts.colorSecondary ||
