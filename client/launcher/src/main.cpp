@@ -1650,9 +1650,21 @@ int main(int argc, char** argv) {
                         if (j.contains("discordShowChar")) rt.cfg.discordShowChar = j["discordShowChar"].get<bool>();
                         if (j.contains("crashUploadConsent")) rt.cfg.crashUploadConsent = j["crashUploadConsent"].get<bool>();
                         auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
-                        if (restartRequired && gta.found) {
+                        if (gta.found) {
                             WriteGtaCommandlineFile(gta.path, rt.cfg.lastGtaWidth, rt.cfg.lastGtaHeight,
                                                     rt.cfg.displayMode, rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
+                        }
+                        if (rt.gtaHwnd && IsWindow(rt.gtaHwnd) &&
+                            (rt.cfg.displayMode == "fullscreen" || rt.cfg.displayMode == "borderless")) {
+                            int sw = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
+                            int sh = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
+                            if (rt.cfg.displayMode == "fullscreen" && GetParent(rt.gtaHwnd) != nullptr) {
+                                SetParent(rt.gtaHwnd, nullptr);
+                                rt.gtaEmbedded.store(false);
+                            }
+                            SetWindowLongW(rt.gtaHwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+                            SetWindowPos(rt.gtaHwnd, HWND_TOP, 0, 0, sw, sh,
+                                         SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
                         }
                         SaveConfig(cfgPath, rt.cfg);
                         newNick = rt.cfg.nickname;
@@ -1748,6 +1760,11 @@ int main(int argc, char** argv) {
                             rt.AppendLog("Connecting in-game GTA IV -> " + addr);
                             SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true,\"inGame\":true}");
                         } else {
+                            {
+                                std::lock_guard<std::mutex> cfgLk(rt.stateMutex);
+                                WriteGtaCommandlineFile(gta.path, rt.cfg.lastGtaWidth, rt.cfg.lastGtaHeight,
+                                                        rt.cfg.displayMode, rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
+                            }
                             DWORD pid = 0;
                             bool needsElev = false;
                             std::string errMsg;
