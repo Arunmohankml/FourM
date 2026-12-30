@@ -670,39 +670,16 @@ static int __fastcall Hooked_GetTotalAmmoKeepFirearm(uintptr_t totalAmmoPtr, uin
 
 static void __declspec(naked) Hooked_RenderPhaseMenuCheck() {
     __asm {
-        push eax
-        mov eax, g_addrMenuActive2
-        cmp byte ptr [eax], 0
-        je  do_render_world
-        mov eax, g_addrMenuPageId
-        mov eax, dword ptr [eax]
-        cmp eax, 0x31
-        je  skip_render_world
-        cmp eax, 0x3E
-        je  skip_render_world
-    do_render_world:
-        pop eax
+        // Always keep the live 3D world rendering behind Map & Settings so opening ESC is instant
+        // and the translucent backdrop shows the live world instead of a black void or oval artifact.
         jmp dword ptr [g_renderPhaseCont]
-    skip_render_world:
-        pop eax
-        jmp dword ptr [g_renderPhaseSkip]
     }
 }
 
 static void __declspec(naked) Hooked_MenuBgAlphaPush() {
     __asm {
+        // Always push translucent dark (0x48) instead of solid black (0xFF) on both Map & Settings.
         push 0x48
-        push eax
-        mov eax, g_addrMenuPageId
-        mov eax, dword ptr [eax]
-        cmp eax, 0x31
-        je  map_opaque
-        cmp eax, 0x3E
-        jne menu_alpha_done
-    map_opaque:
-        mov dword ptr [esp + 4], 0xFF
-    menu_alpha_done:
-        pop eax
         jmp dword ptr [g_menuBgCont]
     }
 }
@@ -2029,10 +2006,10 @@ void GTAIVAdapter::ApplyEarlyPatches() {
     } else {
         patchPushAlpha(0x00393A28, 0x48); // Fullscreen menu background sprite [0x010C7500]
     }
-    patchPushAlpha(0x0039387A, 0x78); // Menu bar/panel sprite [0x010C74EC]
-    patchPushAlpha(0x0039388D, 0x78);
-    patchPushAlpha(0x00393981, 0x78);
-    patchPushAlpha(0x003939AA, 0x78);
+    patchPushAlpha(0x0039387A, 0x52); // Menu bar/panel sprite [0x010C74EC]
+    patchPushAlpha(0x0039388D, 0x52);
+    patchPushAlpha(0x00393981, 0x52);
+    patchPushAlpha(0x003939AA, 0x52);
     // Make native GTA IV menu container boxes (panels, option rows, headers) transparent instead of solid black
     // 0x0038B684: or bl, 0xFF -> mov bl, 0x78; nop (header/panel containers)
     auto* pContAlpha1 = reinterpret_cast<uint8_t*>(base + 0x0038B684);
