@@ -5785,6 +5785,10 @@ std::string GTAIVAdapter::GetRemotePlayerName(uint16_t serverId) const {
 bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intptr_t lParam) {
     if (msg == WM_APP + 78 && g_gameHwnd) {
         HWND root = GetAncestor(g_gameHwnd, GA_ROOT);
+        HWND fg = GetForegroundWindow();
+        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        DWORD curTid = GetCurrentThreadId();
+        bool attached = (fgTid && fgTid != curTid) && AttachThreadInput(fgTid, curTid, TRUE);
         if (root) {
             SetForegroundWindow(root);
             BringWindowToTop(root);
@@ -5792,13 +5796,23 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             SetForegroundWindow(g_gameHwnd);
         }
         SetActiveWindow(g_gameHwnd);
-        ::SetFocus(g_gameHwnd);
+        HWND prevFocus = ::SetFocus(g_gameHwnd);
+        if (attached) AttachThreadInput(fgTid, curTid, FALSE);
         // Re-notify GTA IV's original WndProc so DirectInput mouse/camera immediately re-acquires after closing NUI (e.g. chat).
         if (g_origWndProc) {
             CallWindowProcW(g_origWndProc, g_gameHwnd, WM_ACTIVATEAPP, TRUE, 0);
             CallWindowProcW(g_origWndProc, g_gameHwnd, WM_ACTIVATE, WA_ACTIVE, 0);
-            CallWindowProcW(g_origWndProc, g_gameHwnd, WM_SETFOCUS, 0, 0);
+            CallWindowProcW(g_origWndProc, g_gameHwnd, WM_SETFOCUS, reinterpret_cast<WPARAM>(prevFocus), 0);
         }
+        RECT cr{};
+        if (GetClientRect(g_gameHwnd, &cr)) {
+            POINT pt{(cr.right - cr.left) / 2, (cr.bottom - cr.top) / 2};
+            ClientToScreen(g_gameHwnd, &pt);
+            SetCursorPos(pt.x, pt.y);
+        }
+        GTAIVAdapter::Log("[NUI] Restored game focus fg=" + std::to_string(GetForegroundWindow() == (root ? root : g_gameHwnd)) +
+                          " focus=" + std::to_string(::GetFocus() == g_gameHwnd) +
+                          " attached=" + std::to_string(attached));
         return true;
     }
     // Keep GTA IV running live when switching to other windows (Chrome, ChatGPT, etc.) in windowed mode.

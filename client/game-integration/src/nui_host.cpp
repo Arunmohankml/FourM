@@ -850,6 +850,10 @@ struct NuiHost::Impl {
             ::SetFocus(overlayHwnd);
             if (controller) controller->MoveFocus(0);
         } else if (!keyboard && gameHwnd && OwnsForeground()) {
+            HWND curFocus = ::GetFocus();
+            if (curFocus && (curFocus == overlayHwnd || IsChild(overlayHwnd, curFocus))) {
+                ::SetFocus(nullptr);
+            }
             PostMessageW(gameHwnd, WM_APP + 78, 0, 0);
         }
         SendFocusState();
