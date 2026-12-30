@@ -1170,6 +1170,8 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
     };
     for (const auto& s : m.clientScripts) indexStreamEntry(s, "client_script", "");
     for (const auto& s : m.sharedScripts) indexStreamEntry(s, "shared_script", "");
+    // Index ui_page BEFORE stream_file so files { 'html/index.html' } never shadows kind="ui_page"!
+    if (!m.uiPage.empty()) indexStreamEntry(m.uiPage, "ui_page", "");
     for (const auto& s : m.streamFiles) indexStreamEntry(s, "stream_file", "");
     {
         std::error_code ec;
@@ -1186,7 +1188,6 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
             }
         }
     }
-    if (!m.uiPage.empty()) indexStreamEntry(m.uiPage, "ui_page", "");
     for (const auto& [dtype, path] : m.dataFiles) indexStreamEntry(path, "data_file", dtype);
 
     // Register global exports[resourceName][fnName] wrappers
