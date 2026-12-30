@@ -68,6 +68,15 @@ public:
                 WriteString(st.scriptAnim, 63);
             }
         }
+        if (st.extraFlags != PEF_NONE || st.appearance.hash != 0) {
+            WriteU32(0x31525041); // APR1 minute ped flags & clothing/prop appearance
+            WriteU8(st.extraFlags);
+            WriteU32(st.appearance.hash);
+            if (st.appearance.hash != 0) {
+                for (int c = 0; c < 11; ++c) { WriteU8(st.appearance.drawable[c]); WriteU8(st.appearance.texture[c]); }
+                for (int p = 0; p < 3; ++p) { WriteI8(st.appearance.propIndex[p]); WriteU8(st.appearance.propTex[p]); }
+            }
+        }
     }
 
     void WriteVehicleState(const VehicleStateSnapshot& st) {
@@ -102,6 +111,13 @@ public:
         if (hasDoorAngle) {
             WriteU32(0x31524456); // VDR1 continuous vehicle door angle ratios
             for (int d = 0; d < 6; ++d) WriteU8(st.doorAngle[d]);
+        }
+        if (st.windowBrokenMask || st.extrasMask || st.livery || st.dirtLevel) {
+            WriteU32(0x31584556); // VEX1 windows, extras, livery, dirt
+            WriteU8(st.windowBrokenMask);
+            WriteU16(st.extrasMask);
+            WriteU8(st.livery);
+            WriteU8(st.dirtLevel);
         }
     }
 
@@ -223,6 +239,19 @@ public:
                 }
             }
         }
+        if (ok_ && Remaining() >= 9) {
+            uint32_t marker = 0;
+            std::memcpy(&marker, data_ + pos_, 4);
+            if (marker == 0x31525041) {
+                ReadU32();
+                st.extraFlags = ReadU8();
+                st.appearance.hash = ReadU32();
+                if (st.appearance.hash != 0) {
+                    for (int c = 0; c < 11; ++c) { st.appearance.drawable[c] = ReadU8(); st.appearance.texture[c] = ReadU8(); }
+                    for (int p = 0; p < 3; ++p) { st.appearance.propIndex[p] = ReadI8(); st.appearance.propTex[p] = ReadU8(); }
+                }
+            }
+        }
         return st;
     }
 
@@ -258,6 +287,17 @@ public:
             if (marker == 0x31524456) {
                 ReadU32();
                 for (int d = 0; d < 6; ++d) st.doorAngle[d] = ReadU8();
+            }
+        }
+        if (ok_ && Remaining() >= 9) {
+            uint32_t marker = 0;
+            std::memcpy(&marker, data_ + pos_, 4);
+            if (marker == 0x31584556) {
+                ReadU32();
+                st.windowBrokenMask = ReadU8();
+                st.extrasMask = ReadU16();
+                st.livery = ReadU8();
+                st.dirtLevel = ReadU8();
             }
         }
         return st;

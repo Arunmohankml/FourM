@@ -238,7 +238,13 @@ local function update(id,e,now)
         elseif errSq>0.04 then
             SetCarCoordinatesNoOffset(a,x+ex*blend,y+ey*blend,z+ez*blend)
         end
-        SetCarHeading(a,heading)
+        if SetVehicleQuaternion and (math.abs(e.pitch or 0)>1.5 or math.abs(e.roll or 0)>1.5) then
+            local hr,pr,rr=math.rad(heading)*.5,math.rad(e.pitch or 0)*.5,math.rad(e.roll or 0)*.5
+            local cy,sy,cp,sp,cr,sr=math.cos(hr),math.sin(hr),math.cos(pr),math.sin(pr),math.cos(rr),math.sin(rr)
+            SetVehicleQuaternion(a, sp*cr*cy-cp*sr*sy, cp*sr*cy+sp*cr*sy, cp*cr*sy-sp*sr*cy, cp*cr*cy+sp*sr*sy)
+        else
+            SetCarHeading(a,heading)
+        end
         SetCarForwardSpeed(a,s+math.max(-2.5,math.min(2.5,(dx*ex+dy*ey)*2.0)))
         if e.hp and e.hp>0 and SetCarHealth and math.abs((e.lastHp or -1)-e.hp)>=25 then
             SetCarHealth(a,e.hp)

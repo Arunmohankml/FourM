@@ -804,6 +804,10 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 dst.tyreBurstMask = vs.tyreBurstMask;
                 dst.lockStatus = vs.lockStatus;
                 dst.flags = vs.flags;
+                dst.windowBrokenMask = vs.windowBrokenMask;
+                dst.extrasMask = vs.extrasMask;
+                dst.livery = vs.livery;
+                dst.dirtLevel = vs.dirtLevel;
                 dst.timestampMs = carRates_[vs.entityId].Stamp(dst.timestampMs, vs.timestampMs,
                                                                static_cast<uint32_t>(nowMs));
                 uint16_t vdirty = VSG_NONE;

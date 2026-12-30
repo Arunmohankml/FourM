@@ -48,7 +48,8 @@ enum VehicleSyncGroup : uint16_t {
     VSG_TELEMETRY  = 1 << 9, // fuel, mileage
     VSG_OWNERSHIP  = 1 << 10, // ownerPlayerId, lockStatus
     VSG_APPEARANCE = 1 << 11, // modelHash, colors
-    VSG_ALL        = 0x0FFF,
+    VSG_EXTRAS     = 1 << 12, // windows, extras, livery, dirtLevel
+    VSG_ALL        = 0x1FFF,
 };
 
 enum PedSyncGroup : uint16_t {
@@ -88,6 +89,8 @@ enum class GameEventType : uint16_t {
     EntityCreate    = 13,
     EntityDestroy   = 14,
     AuthorityChange = 15,
+    Explosion       = 16,
+    Fire            = 17,
 };
 
 struct GameEventMessage {

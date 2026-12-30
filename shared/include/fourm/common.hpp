@@ -122,8 +122,24 @@ enum VehicleFlags : uint16_t {
     VF_LOCKED     = 1 << 5,
     VF_BURNING    = 1 << 6,
     VF_DEAD       = 1 << 7,
-    VF_IN_AIR     = 1 << 8,
-    VF_UPSIDEDOWN = 1 << 9,
+    VF_IN_AIR          = 1 << 8,
+    VF_UPSIDEDOWN      = 1 << 9,
+    VF_SIREN_NO_DRIVER = 1 << 10,
+};
+
+enum PlayerExtraFlags : uint8_t {
+    PEF_NONE       = 0,
+    PEF_CLIMBING   = 1 << 0,
+    PEF_DRIVEBY    = 1 << 1,
+    PEF_APPEARANCE = 1 << 2,
+};
+
+struct PlayerAppearance {
+    uint8_t drawable[11] = {};
+    uint8_t texture[11]  = {};
+    int8_t  propIndex[3] = {-1, -1, -1};
+    uint8_t propTex[3]   = {};
+    uint32_t hash = 0;
 };
 
 inline bool ValidAnimLabel(const std::string& label) {
@@ -150,6 +166,8 @@ struct PlayerStateSnapshot {
     uint32_t animNameHash = 0;
     uint16_t animPhase = 0;
     uint16_t clipAmmo = 0xffff; // unknown on legacy peers
+    uint8_t extraFlags = PEF_NONE;
+    PlayerAppearance appearance{};
     std::string scriptGroup, scriptAnim;
 };
 
@@ -181,6 +199,10 @@ struct VehicleStateSnapshot {
     uint16_t flags = VF_NONE;
     float fuel = 100.0f;
     float mileage = 0.0f;
+    uint8_t windowBrokenMask = 0;
+    uint16_t extrasMask = 0;
+    uint8_t livery = 0;
+    uint8_t dirtLevel = 0;
 };
 
 struct PedStateSnapshot {

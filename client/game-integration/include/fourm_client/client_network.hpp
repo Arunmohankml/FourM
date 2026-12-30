@@ -76,6 +76,11 @@ private:
     std::string pendingLocalNameForLua_;
 
     uint64_t lastSendStateMs_ = 0;
+    uint64_t lastHeartbeatStateMs_ = 0;
+    PlayerStateSnapshot lastSentPlayerSnap_{};
+    VehicleStateSnapshot lastSentVehSnap_{};
+    bool hasSentPlayerSnap_ = false;
+    bool hasSentVehSnap_ = false;
     uint64_t lastHeartbeatMs_ = 0;
     uint64_t lastRetransmitMs_ = 0;
     uint64_t bytesIn_ = 0, bytesOut_ = 0, lastStatsMs_ = 0;

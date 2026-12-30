@@ -67,7 +67,8 @@ uint16_t ComputePlayerDirtyMask(const PlayerStateSnapshot& prev, const PlayerSta
         m |= PSG_MOVEMENT;
     }
     constexpr uint16_t kLocoBits = PMF_JUMPING | PMF_FALLING | PMF_SWIMMING | PMF_CROUCHING;
-    if (((prev.moveFlags ^ cur.moveFlags) & kLocoBits) != 0) {
+    if (((prev.moveFlags ^ cur.moveFlags) & kLocoBits) != 0 ||
+        ((prev.extraFlags ^ cur.extraFlags) & (PEF_CLIMBING | PEF_DRIVEBY)) != 0) {
         m |= PSG_LOCOMOTION;
     }
     constexpr uint16_t kCombatBits = PMF_AIMING | PMF_FIRING | PMF_MELEE | PMF_RELOADING;
@@ -93,7 +94,7 @@ uint16_t ComputePlayerDirtyMask(const PlayerStateSnapshot& prev, const PlayerSta
     if (prev.vehicleId != cur.vehicleId || prev.seatIndex != cur.seatIndex) {
         m |= PSG_VEHICLE_OCC;
     }
-    if (prev.modelHash != cur.modelHash) {
+    if (prev.modelHash != cur.modelHash || prev.appearance.hash != cur.appearance.hash) {
         m |= PSG_IDENTITY;
     }
     return m;
@@ -117,7 +118,7 @@ uint16_t ComputeVehicleDirtyMask(const VehicleStateSnapshot& prev, const Vehicle
         ChangedF(prev.brake, cur.brake, 0.01f)) {
         m |= VSG_CONTROLS;
     }
-    constexpr uint16_t kEngineFlags = VF_ENGINE_ON | VF_LIGHTS_ON | VF_SIREN_ON | VF_HORN_ON | VF_HANDBRAKE | VF_IN_AIR | VF_UPSIDEDOWN;
+    constexpr uint16_t kEngineFlags = VF_ENGINE_ON | VF_LIGHTS_ON | VF_SIREN_ON | VF_HORN_ON | VF_HANDBRAKE | VF_IN_AIR | VF_UPSIDEDOWN | VF_SIREN_NO_DRIVER;
     if (ChangedF(prev.engineHealth, cur.engineHealth, 0.5f) ||
         ((prev.flags ^ cur.flags) & kEngineFlags) != 0) {
         m |= VSG_ENGINE;
@@ -153,6 +154,10 @@ uint16_t ComputeVehicleDirtyMask(const VehicleStateSnapshot& prev, const Vehicle
         prev.colorSecondary != cur.colorSecondary || prev.colorExtra1 != cur.colorExtra1 ||
         prev.colorExtra2 != cur.colorExtra2) {
         m |= VSG_APPEARANCE;
+    }
+    if (prev.windowBrokenMask != cur.windowBrokenMask || prev.extrasMask != cur.extrasMask ||
+        prev.livery != cur.livery || prev.dirtLevel != cur.dirtLevel) {
+        m |= VSG_EXTRAS;
     }
     return m;
 }
@@ -222,6 +227,9 @@ void WritePlayerDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
     if (dirtyMask & (PSG_MOVEMENT | PSG_LOCOMOTION | PSG_COMBAT | PSG_HEALTH | PSG_RAGDOLL)) {
         w.WriteU16(st.moveFlags);
     }
+    if (dirtyMask & PSG_LOCOMOTION) {
+        w.WriteU8(st.extraFlags);
+    }
     if (dirtyMask & PSG_MOVEMENT) {
         w.WriteVec3(st.velocity);
     }
@@ -254,6 +262,11 @@ void WritePlayerDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
     }
     if (dirtyMask & PSG_IDENTITY) {
         w.WriteU32(st.modelHash);
+        w.WriteU32(st.appearance.hash);
+        if (st.appearance.hash != 0) {
+            for (int c = 0; c < 11; ++c) { w.WriteU8(st.appearance.drawable[c]); w.WriteU8(st.appearance.texture[c]); }
+            for (int p = 0; p < 3; ++p) { w.WriteI8(st.appearance.propIndex[p]); w.WriteU8(st.appearance.propTex[p]); }
+        }
     }
 }
 
@@ -274,6 +287,9 @@ bool ReadPlayerDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
     }
     if (dirtyMask & (PSG_MOVEMENT | PSG_LOCOMOTION | PSG_COMBAT | PSG_HEALTH | PSG_RAGDOLL)) {
         inOut.moveFlags = r.ReadU16();
+    }
+    if (dirtyMask & PSG_LOCOMOTION) {
+        inOut.extraFlags = r.ReadU8();
     }
     if (dirtyMask & PSG_MOVEMENT) {
         inOut.velocity = r.ReadVec3();
@@ -310,6 +326,11 @@ bool ReadPlayerDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
     }
     if (dirtyMask & PSG_IDENTITY) {
         inOut.modelHash = r.ReadU32();
+        inOut.appearance.hash = r.ReadU32();
+        if (inOut.appearance.hash != 0) {
+            for (int c = 0; c < 11; ++c) { inOut.appearance.drawable[c] = r.ReadU8(); inOut.appearance.texture[c] = r.ReadU8(); }
+            for (int p = 0; p < 3; ++p) { inOut.appearance.propIndex[p] = r.ReadI8(); inOut.appearance.propTex[p] = r.ReadU8(); }
+        }
     }
     return r.Ok();
 }
@@ -375,6 +396,12 @@ void WriteVehicleDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uin
         w.WriteU8(st.colorExtra1);
         w.WriteU8(st.colorExtra2);
     }
+    if (dirtyMask & VSG_EXTRAS) {
+        w.WriteU8(st.windowBrokenMask);
+        w.WriteU16(st.extrasMask);
+        w.WriteU8(st.livery);
+        w.WriteU8(st.dirtLevel);
+    }
 }
 
 bool ReadVehicleDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uint32_t& authorityEpoch,
@@ -438,6 +465,12 @@ bool ReadVehicleDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, ui
         inOut.colorSecondary = r.ReadU8();
         inOut.colorExtra1 = r.ReadU8();
         inOut.colorExtra2 = r.ReadU8();
+    }
+    if (dirtyMask & VSG_EXTRAS) {
+        inOut.windowBrokenMask = r.ReadU8();
+        inOut.extrasMask = r.ReadU16();
+        inOut.livery = r.ReadU8();
+        inOut.dirtLevel = r.ReadU8();
     }
     return r.Ok();
 }

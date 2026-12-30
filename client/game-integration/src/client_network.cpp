@@ -270,6 +270,33 @@ void ClientNetwork::Tick() {
             SendReliable(PacketType::PlayerDamage, dw.Data());
         }
     }
+    {
+        GTAIVAdapter::LocalExplosionReport exp{};
+        while (adapter_.ConsumeLocalExplosion(exp)) {
+            GameEventMessage ev{};
+            ev.eventType = GameEventType::Explosion;
+            ev.netId = ReplicationWorld::PlayerNetId(localPlayerId_);
+            ev.sourcePlayerId = localPlayerId_;
+            ev.paramA = exp.expType;
+            ev.valueA = exp.radius;
+            ev.vecA = exp.position;
+            ByteWriter ew;
+            WriteGameEvent(ew, ev);
+            QueueReliable(PacketType::GameEvent, ew.Data());
+        }
+        GTAIVAdapter::LocalVehDamageReport vd{};
+        while (adapter_.ConsumeLocalVehDamage(vd)) {
+            GameEventMessage ev{};
+            ev.eventType = GameEventType::VehicleDamage;
+            ev.netId = ReplicationWorld::VehicleNetId(vd.vehNetId);
+            ev.sourcePlayerId = localPlayerId_;
+            ev.valueA = vd.damage;
+            ev.vecA = vd.offset;
+            ByteWriter ew;
+            WriteGameEvent(ew, ev);
+            QueueReliable(PacketType::GameEvent, ew.Data());
+        }
+    }
 
     // Register local entered street vehicles on server
     {
@@ -285,7 +312,18 @@ void ClientNetwork::Tick() {
 
 
     static uint64_t s_lastNetLogMs = 0;
-    if (nowMs - lastSendStateMs_ >= 40) {
+    // Adaptive outbound cadence: 25ms (40Hz) combat/driving/jumping, 50ms (20Hz) moving, 120ms (8Hz) idle
+    uint32_t sendIntervalMs = 50;
+    if (hasSentPlayerSnap_) {
+        bool highAct = (lastSentPlayerSnap_.moveFlags & (PMF_AIMING | PMF_FIRING | PMF_MELEE | PMF_JUMPING | PMF_FALLING | PMF_RAGDOLL | PMF_RELOADING)) != 0 ||
+                       (lastSentPlayerSnap_.extraFlags & (PEF_CLIMBING | PEF_DRIVEBY)) != 0 ||
+                       ((lastSentPlayerSnap_.moveFlags & PMF_IN_VEHICLE) && lastSentPlayerSnap_.velocity.LengthSq() > 2.25f) ||
+                       lastSentPlayerSnap_.velocity.LengthSq() > 16.0f;
+        bool moving = lastSentPlayerSnap_.velocity.LengthSq() > 0.04f ||
+                      (lastSentPlayerSnap_.moveFlags & (PMF_WALKING | PMF_RUNNING | PMF_SPRINTING | PMF_ENTERING_VEH | PMF_EXITING_VEH)) != 0;
+        sendIntervalMs = highAct ? 25u : (moving ? 50u : 120u);
+    }
+    if (nowMs - lastSendStateMs_ >= sendIntervalMs) {
         lastSendStateMs_ = nowMs;
         PlayerStateSnapshot st{};
         if (adapter_.ReadLocalPlayerState(st)) {
@@ -312,9 +350,17 @@ void ClientNetwork::Tick() {
                 }
                 lastSentVehicleId_ = st.vehicleId;
             }
-            ByteWriter w;
-            w.WritePlayerState(st);
-            SendUnreliable(PacketType::PlayerState, w.Data());
+            bool playerDirty = !hasSentPlayerSnap_ ||
+                               ComputePlayerDirtyMask(lastSentPlayerSnap_, st) != PSG_NONE ||
+                               (nowMs - lastHeartbeatStateMs_ >= 450);
+            if (playerDirty) {
+                ByteWriter w;
+                w.WritePlayerState(st);
+                SendUnreliable(PacketType::PlayerState, w.Data());
+                lastSentPlayerSnap_ = st;
+                hasSentPlayerSnap_ = true;
+                lastHeartbeatStateMs_ = nowMs;
+            }
             EmitLocalGameplayEvents(st);
             if (sentStates_ == 0) {
                 GTAIVAdapter::Log("[Net] First local PlayerState sent pid=" + std::to_string(localPlayerId_) +
@@ -333,9 +379,18 @@ void ClientNetwork::Tick() {
         if (adapter_.ConsumeLocalVehicleState(vs)) {
             vs.ownerPlayerId = localPlayerId_;
             vs.driverPlayerId = localPlayerId_;
-            ByteWriter vw;
-            vw.WriteVehicleState(vs);
-            SendUnreliable(PacketType::VehicleState, vw.Data());
+            bool vehDirty = !hasSentVehSnap_ ||
+                            ComputeVehicleDirtyMask(lastSentVehSnap_, vs) != VSG_NONE ||
+                            (nowMs - lastHeartbeatStateMs_ >= 450);
+            if (vehDirty) {
+                ByteWriter vw;
+                vw.WriteVehicleState(vs);
+                SendUnreliable(PacketType::VehicleState, vw.Data());
+                lastSentVehSnap_ = vs;
+                hasSentVehSnap_ = true;
+            }
+        } else {
+            hasSentVehSnap_ = false;
         }
     }
     if (nowMs - s_lastNetLogMs >= 5000) {
@@ -465,6 +520,11 @@ void ClientNetwork::ProcessIncoming(uint64_t nowMs) {
                             adapter_.SetLocalAuthority(vid, ev.sourcePlayerId == localPlayerId_);
                         }
                     }
+                } else if (ev.eventType == GameEventType::Explosion && ev.sourcePlayerId != localPlayerId_) {
+                    adapter_.TriggerRemoteExplosion(ev.vecA, ev.paramA, ev.valueA > 0.1f ? ev.valueA : 1.0f);
+                } else if (ev.eventType == GameEventType::VehicleDamage && ev.sourcePlayerId != localPlayerId_) {
+                    uint32_t vid = (ev.netId >= 0x20000000u && ev.netId < 0x30000000u) ? (ev.netId - 0x20000000u) : ev.netId;
+                    adapter_.ApplyRemoteVehDamage(vid, ev.vecA, ev.valueA);
                 }
             }
         } else if (type == PacketType::StateBatch && peer_.Ordered() && hdr.flags == PF_SEQUENCED) {

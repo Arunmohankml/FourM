@@ -91,6 +91,21 @@ public:
     bool ConsumeLocalImpact(LocalImpactReport& out);
     void PushIncomingImpact(uint16_t attackerId, float damage, uint32_t weaponHash, uint8_t hitKind, const Vec3& impulse);
 
+    struct LocalExplosionReport {
+        Vec3 position{};
+        uint32_t expType = 0;
+        float radius = 1.0f;
+    };
+    struct LocalVehDamageReport {
+        uint32_t vehNetId = INVALID_ENTITY_ID;
+        Vec3 offset{};
+        float damage = 0.0f;
+    };
+    bool ConsumeLocalExplosion(LocalExplosionReport& out);
+    void TriggerRemoteExplosion(const Vec3& pos, uint32_t expType, float radius);
+    bool ConsumeLocalVehDamage(LocalVehDamageReport& out);
+    void ApplyRemoteVehDamage(uint32_t vehNetId, const Vec3& offset, float damage);
+
     // Overlay / Input state accessed from DX9 EndScene & WndProc hooks
     void RenderOverlay(void* d3dDevice);
     void OnDeviceLost();
@@ -175,6 +190,9 @@ private:
         bool wasDead = false;
         bool wasCrouching = false;
         uint32_t lastWeapon = 0;
+        uint32_t lastAppearanceHash = 0;
+        bool wasReloading = false;
+        uint64_t nextReloadAnimMs = 0;
         uint32_t lastVehicleId = INVALID_ENTITY_ID;
         int8_t lastSeatIndex = -1;
         uint32_t authVehicleId = INVALID_ENTITY_ID;
@@ -207,6 +225,14 @@ private:
         uint64_t nextBurnoutMs = 0;
         bool wasBurnout = false;
         float lastSteerAngle = 0.0f;
+        uint8_t lastWindowBrokenMask = 0;
+        uint16_t lastExtrasMask = 0;
+        bool extrasApplied = false;
+        uint8_t lastLivery = 0;
+        uint8_t lastDirtLevel = 0;
+        uint64_t nextHandbrakeMs = 0;
+        bool wasHandbrake = false;
+        uint64_t nextHeliBladesMs = 0;
         VehicleStateSnapshot targetState;
     };
 
@@ -255,6 +281,7 @@ private:
             CreateVeh, UpdateVeh, RemoveVeh,
             PutInVeh, BindVeh, SetAuthority,
             RemoteShot, IncomingImpact,
+            RemoteExplosion, RemoteVehDamage,
             SetWeather, SetTime, LocalSpawn
         } kind{};
         uint16_t playerId = 0;
@@ -286,6 +313,8 @@ private:
     uint32_t outVehLocalHandle_ = 0;
     std::deque<PendingShot> outShots_;
     std::deque<LocalImpactReport> outImpacts_;
+    std::deque<LocalExplosionReport> outExplosions_;
+    std::deque<LocalVehDamageReport> outVehDamages_;
 
     std::mutex uiMutex_;
     std::unordered_map<uint16_t, RemoteMeta> remoteMeta_;
@@ -364,6 +393,19 @@ private:
     uint64_t localGroundedAtMs_ = 0;
     bool prevMeleeLmb_ = false;
     uint64_t localMeleeEdgeUntilMs_ = 0;
+    uint64_t nextAppearanceScanMs_ = 0;
+    PlayerAppearance cachedLocalAppearance_{};
+    uint16_t prevLocalClipAmmo_ = 0xffff;
+    uint32_t prevReloadWeapon_ = 0;
+    uint64_t localReloadUntilMs_ = 0;
+    uint64_t nextVehExScanMs_ = 0;
+    uint32_t lastDamageVehId_ = INVALID_ENTITY_ID;
+    float lastDamageVehHp_ = -1.0f;
+    std::deque<LocalExplosionReport> localExplosions_;
+    std::deque<LocalVehDamageReport> localVehDamages_;
+    uint64_t nextExplosionScanMs_ = 0;
+    uint64_t lastExplosionEmitMs_ = 0;
+    Vec3 lastExplosionPos_{};
 };
 
 } // namespace fourm::client
