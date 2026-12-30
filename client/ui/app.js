@@ -330,7 +330,28 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     }
 
+    let restartTimer = null;
+    function stopRestartCountdown() {
+        if (restartTimer) {
+            clearInterval(restartTimer);
+            restartTimer = null;
+        }
+    }
+
     document.getElementById('btnSaveSettings').onclick = async () => {
+        const prev = {
+            nickname: appStatus.nickname || 'Player',
+            gtaPath: appStatus.gtaPath || '',
+            displayMode: (appStatus.displayMode === 'windowed') ? 'windowed' : 'fullscreen',
+            width: appStatus.width || 1280,
+            height: appStatus.height || 720,
+            commandlineFlags: Array.from(appStatus.commandlineFlags || []),
+            commandlineCustom: appStatus.commandlineCustom || '',
+            discordRpc: appStatus.discordRpc !== false,
+            discordShowChar: appStatus.discordShowChar !== false,
+            crashUploadConsent: appStatus.crashUploadConsent === true
+        };
+
         const nickname = document.getElementById('settingNickname').value.trim() || 'Player';
         const gtaPath = document.getElementById('settingGtaPath').value.trim();
         const displayMode = (document.getElementById('settingDisplayMode').value === 'windowed') ? 'windowed' : 'fullscreen';
@@ -341,15 +362,66 @@ document.addEventListener('DOMContentLoaded', () => {
         const discordRpc = document.getElementById('chkDiscordRpc').checked;
         const discordShowChar = document.getElementById('chkDiscordChar').checked;
         const crashUploadConsent = document.getElementById('chkCrashConsent').checked;
-        const res = await apiPost('/api/settings', {
+
+        const resChanged = (width !== prev.width || height !== prev.height || displayMode !== prev.displayMode);
+
+        await apiPost('/api/settings', {
             nickname, gtaPath, displayMode, width, height, commandlineFlags, commandlineCustom,
             discordRpc, discordShowChar, crashUploadConsent
         });
         await refreshStatus();
-        document.getElementById('settingsStatus').textContent = res.restartRequired
-            ? (appStatus.gtaStatus + ' — Restart GTA IV / launcher to apply commandline & resolution changes.')
-            : appStatus.gtaStatus;
-        showToast(res.restartRequired ? 'Saved! Please restart GTA IV to apply changes.' : 'Settings saved');
+        document.getElementById('settingsStatus').textContent = appStatus.gtaStatus;
+
+        if (!resChanged) {
+            showToast('Settings saved');
+            return;
+        }
+
+        const modal = document.getElementById('restartModal');
+        const sub = document.getElementById('restartModalSub');
+        const cdEl = document.getElementById('restartCountdown');
+        const btnRow = document.getElementById('restartBtnRow');
+        const cancelRow = document.getElementById('restartCancelRow');
+        stopRestartCountdown();
+        sub.textContent = `Changed from ${prev.width}x${prev.height} (${prev.displayMode}) to ${width}x${height} (${displayMode}). Restart now to apply?`;
+        cdEl.style.display = 'none';
+        btnRow.style.display = 'flex';
+        cancelRow.style.display = 'none';
+        modal.style.display = 'flex';
+
+        document.getElementById('btnRevertSettings').onclick = async () => {
+            stopRestartCountdown();
+            await apiPost('/api/settings', prev);
+            await refreshStatus();
+            modal.style.display = 'none';
+            showToast(`Reverted to ${prev.width}x${prev.height} (${prev.displayMode})`);
+        };
+
+        document.getElementById('btnCancelRestart').onclick = () => {
+            stopRestartCountdown();
+            modal.style.display = 'none';
+            showToast('Restart cancelled (changes remain saved)');
+        };
+
+        document.getElementById('btnConfirmRestart').onclick = () => {
+            btnRow.style.display = 'none';
+            cancelRow.style.display = 'flex';
+            cdEl.style.display = 'block';
+            let remaining = 6;
+            cdEl.textContent = `Restarting in ${remaining}...`;
+            restartTimer = setInterval(async () => {
+                remaining--;
+                if (remaining > 0) {
+                    cdEl.textContent = `Restarting in ${remaining}...`;
+                } else {
+                    stopRestartCountdown();
+                    cdEl.textContent = 'Restarting now...';
+                    try {
+                        await apiPost('/api/restart-launcher', {});
+                    } catch (_) {}
+                }
+            }, 1000);
+        };
     };
 
     let lastCrashReport = null;

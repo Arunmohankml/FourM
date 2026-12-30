@@ -1700,6 +1700,30 @@ int main(int argc, char** argv) {
                 }
                 auto report = CollectCrashReports(gta.path, gta.version);
                 SendHttpResponse(c, "200 OK", "application/json", report.dump());
+            } else if (path == "/api/restart-launcher" && method == "POST") {
+                SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                closesocket(c);
+                std::wstring selfExe = (exeDir / "FourMLauncher.exe").wstring();
+                std::wstring selfDir = exeDir.wstring();
+                HANDLE hOldGta = rt.hGtaProcess;
+                if (hOldGta) {
+                    TerminateProcess(hOldGta, 0);
+                    CloseHandle(hOldGta);
+                    rt.hGtaProcess = nullptr;
+                }
+                std::thread([selfExe, selfDir]() {
+                    Sleep(450);
+                    STARTUPINFOW si{}; si.cb = sizeof(si);
+                    PROCESS_INFORMATION pi{};
+                    std::wstring cmd = L"\"" + selfExe + L"\"";
+                    if (CreateProcessW(selfExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0,
+                                       nullptr, selfDir.c_str(), &si, &pi)) {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                    ExitProcess(0);
+                }).detach();
+                continue;
             } else if (path == "/api/favorites" && method == "POST") {
                 try {
                     auto j = nlohmann::json::parse(body);
