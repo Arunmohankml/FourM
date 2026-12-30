@@ -600,20 +600,12 @@ HRESULT WINAPI Hooked_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
         std::lock_guard<std::mutex> lock(g_d3dMutex);
         g_adapter->OnDeviceLost();
     }
-    FourMDisplayConfig cfg = ReadFourMDisplayConfig();
-    if (pp) {
-        if (cfg.width >= 640 && cfg.height >= 480) {
-            pp->BackBufferWidth = static_cast<UINT>(cfg.width);
-            pp->BackBufferHeight = static_cast<UINT>(cfg.height);
-        }
-        // Keep D3D9 in windowed swap-chain mode and stretch via WS_POPUP in fullscreen/borderless
-        // for instant Alt-Tab, zero exclusive-mode crashes, and true fullscreen at reduced resolutions.
-        pp->Windowed = TRUE;
-        pp->FullScreen_RefreshRateInHz = 0;
-    }
+    // Never mutate pp->Windowed / BackBufferWidth / BackBufferHeight inside Reset:
+    // GTA IV's D3D9 device & GPU driver crash (0xC0000005) if Reset alters swap-chain
+    // mode during init or Alt-Tab. Borderless stretching is handled purely via Win32 WS_POPUP.
     HRESULT hr = g_origReset(dev, pp);
-    if (SUCCEEDED(hr) && g_gameHwnd && IsWindow(g_gameHwnd)) {
-        ApplyDisplayModeToWindow(g_gameHwnd, cfg);
+    if (SUCCEEDED(hr) && pp && pp->Windowed && g_gameHwnd && IsWindow(g_gameHwnd)) {
+        ApplyDisplayModeToWindow(g_gameHwnd, ReadFourMDisplayConfig());
     }
     return hr;
 }
