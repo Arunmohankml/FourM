@@ -299,6 +299,32 @@ void ApplyFourMWindowBranding(HWND hwnd) {
     brandOne(hwnd);
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (root && root != hwnd) brandOne(root);
+
+    // Prevent GTA IV's white Win32 title bar strip from flashing in fullscreen/borderless mode.
+    HWND topWnd = (root && IsWindow(root)) ? root : hwnd;
+    if (GetParent(topWnd) == nullptr) {
+        std::ifstream cf("commandline.txt");
+        bool wantFull = false, wantBorderless = false, wantWindowed = false;
+        std::string tok;
+        while (cf >> tok) {
+            for (char& c : tok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (tok == "-fullscreen") wantFull = true;
+            else if (tok == "-borderless") wantBorderless = true;
+            else if (tok == "-windowed") wantWindowed = true;
+        }
+        if (wantFull || wantBorderless || !wantWindowed) {
+            LONG st = GetWindowLongW(topWnd, GWL_STYLE);
+            LONG targetSt = (st & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER))
+                            | WS_POPUP | WS_VISIBLE;
+            if (st != targetSt) SetWindowLongW(topWnd, GWL_STYLE, targetSt);
+            LONG ex = GetWindowLongW(topWnd, GWL_EXSTYLE);
+            LONG targetEx = ex & ~(WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+            if (ex != targetEx) SetWindowLongW(topWnd, GWL_EXSTYLE, targetEx);
+            int sw = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
+            int sh = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
+            SetWindowPos(topWnd, HWND_TOP, 0, 0, sw, sh, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
     g_brandedHwnd.store(hwnd);
 }
 

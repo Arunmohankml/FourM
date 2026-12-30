@@ -555,8 +555,12 @@ void ResolveConfiguredGtaSize(const std::string& gtaPath, const LauncherConfig& 
     int screenH = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
     outW = screenW;
     outH = screenH;
-    outX = -1;
-    outY = -1;
+    outX = 0;
+    outY = 0;
+
+    if (cfg.displayMode == "fullscreen" || cfg.displayMode == "borderless") {
+        return;
+    }
 
     int cmdW = 0, cmdH = 0;
     if (!gtaPath.empty()) {
@@ -1415,14 +1419,16 @@ int main(int argc, char** argv) {
                 int sh = workArea.bottom - workArea.top;
                 int ww = std::clamp(splashW, 320, screenW);
                 int wh = std::clamp(splashH, 240, screenH);
-                const bool fullMonitor = (ww >= screenW && wh >= screenH);
+                const bool fullMonitor = (rt.cfg.displayMode == "fullscreen" || rt.cfg.displayMode == "borderless") ||
+                                         (ww >= screenW && wh >= screenH);
                 int wx = fullMonitor ? 0
                        : (splashX >= 0 && splashX + ww <= screenW + 16 ? splashX : workArea.left + (sw - ww) / 2);
                 int wy = fullMonitor ? 0
                        : (splashY >= 0 && splashY + wh <= screenH + 16 ? splashY : workArea.top + (sh - wh) / 2);
+                if (fullMonitor) { ww = screenW; wh = screenH; }
 
                 HWND splashHwnd = CreateWindowExW(
-                    WS_EX_APPWINDOW,
+                    WS_EX_APPWINDOW | (fullMonitor ? WS_EX_TOPMOST : 0),
                     L"FourMLauncherSplashClass", L"FOURM",
                     WS_POPUP | WS_VISIBLE,
                     wx, wy, ww, wh,
