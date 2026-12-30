@@ -282,7 +282,7 @@ struct LauncherConfig {
     bool discordRpc = true;
     bool discordShowChar = true;
     bool crashUploadConsent = false;
-    std::string displayMode = "borderless"; // "fullscreen", "borderless", "windowed"
+    std::string displayMode = "fullscreen"; // "fullscreen" or "windowed"
     std::vector<std::string> commandlineFlags = {"-norestrictions", "-nomemrestrict", "-availablevidmem 4096"};
     std::string commandlineCustom;
 };
@@ -1645,7 +1645,7 @@ int main(int argc, char** argv) {
                         }
                         if (j.contains("displayMode")) {
                             std::string dm = j["displayMode"].get<std::string>();
-                            if (dm != "fullscreen" && dm != "borderless" && dm != "windowed") dm = "borderless";
+                            if (dm != "fullscreen" && dm != "windowed") dm = "fullscreen";
                             if (dm != rt.cfg.displayMode) restartRequired = true;
                             rt.cfg.displayMode = dm;
                         }
