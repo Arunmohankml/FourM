@@ -8,10 +8,14 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <objbase.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <sstream>
@@ -58,6 +62,10 @@ struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler : public IUnkno
 
 struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Environment* createdEnvironment) = 0;
+};
+
+struct ICoreWebView2CapturePreviewCompletedHandler : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode) = 0;
 };
 
 struct ICoreWebView2WebMessageReceivedEventArgs : public IUnknown {
@@ -567,13 +575,55 @@ struct NuiHost::Impl {
 
     std::mutex qMutex;
     struct PendingMsg {
-        int kind = 0; // 0 = loadPage, 1 = postMsg, 2 = setFocus, 3 = syncBounds
+        int kind = 0; // 0=loadPage, 1=postMsg, 2=setFocus, 3=syncBounds, 4=removePage, 5=clearPages, 6=createDui, 7=setDuiUrl, 8=destroyDui, 9=sendDuiMsg, 10=clearDuis
         std::string resName;
         std::string data;
         bool focus = false;
         bool cursor = false;
+        uint32_t duiId = 0;
+        int w = 0;
+        int h = 0;
     };
     std::queue<PendingMsg> queue;
+
+    struct DuiPixelBuffer {
+        uint64_t revision = 0;
+        int w = 0;
+        int h = 0;
+        std::vector<uint32_t> argb;
+    };
+    struct DuiInstance {
+        uint32_t id = 0;
+        int w = 512;
+        int h = 512;
+        std::string resName;
+        std::string url;
+        HWND hwnd = nullptr;
+        ICoreWebView2Controller* controller = nullptr;
+        ICoreWebView2* webview = nullptr;
+        bool loaded = false;
+        bool captureInFlight = false;
+        std::vector<std::string> pendingMsgs;
+        std::mutex pixelMutex;
+        DuiPixelBuffer latest;
+    };
+    std::mutex duiMapMutex;
+    std::unordered_map<uint32_t, std::shared_ptr<DuiInstance>> duis;
+    std::atomic<uint32_t> nextDuiId{1};
+    bool duiTimerActive = false;
+
+    std::string ResolveResourceUrl(const std::string& resName, const std::string& urlOrPath) const {
+        if (urlOrPath.rfind("http://", 0) == 0 || urlOrPath.rfind("https://", 0) == 0 ||
+            urlOrPath.rfind("data:", 0) == 0) {
+            return urlOrPath;
+        }
+        std::string rel = urlOrPath;
+        std::replace(rel.begin(), rel.end(), '\\', '/');
+        while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+        return "http://127.0.0.1:" + std::to_string(httpPort) + "/" + resName + "/" + rel;
+    }
+
+    void CaptureAllDuis();
 
     ICoreWebView2Environment* env = nullptr;
     ICoreWebView2Controller* controller = nullptr;
@@ -939,6 +989,102 @@ private:
     Fn fn_;
 };
 
+template <typename Fn>
+class CaptureHandler final : public ICoreWebView2CapturePreviewCompletedHandler {
+public:
+    explicit CaptureHandler(Fn fn) : fn_(std::move(fn)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
+        *ppv = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode) override {
+        fn_(errorCode);
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    Fn fn_;
+};
+
+static bool DecodeIStreamPngToArgb(IStream* stream, int& outW, int& outH, std::vector<uint32_t>& outArgb) {
+    if (!stream) return false;
+    LARGE_INTEGER zero{};
+    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(stream, FALSE);
+    bool ok = false;
+    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+        UINT w = bmp->GetWidth();
+        UINT h = bmp->GetHeight();
+        if (w > 0 && h > 0 && w <= 2048 && h <= 2048) {
+            Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+            Gdiplus::BitmapData bd{};
+            if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+                outW = static_cast<int>(w);
+                outH = static_cast<int>(h);
+                outArgb.resize(static_cast<size_t>(w) * h);
+                for (UINT y = 0; y < h; ++y) {
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                        static_cast<const uint8_t*>(bd.Scan0) + y * bd.Stride);
+                    std::memcpy(outArgb.data() + static_cast<size_t>(y) * w, src, static_cast<size_t>(w) * 4);
+                }
+                bmp->UnlockBits(&bd);
+                ok = true;
+            }
+        }
+    }
+    delete bmp;
+    return ok;
+}
+
+} // namespace (temp pause)
+void NuiHost::Impl::CaptureAllDuis() {
+    std::vector<std::shared_ptr<DuiInstance>> snap;
+    {
+        std::lock_guard<std::mutex> lk(duiMapMutex);
+        snap.reserve(duis.size());
+        for (const auto& [did, inst] : duis) snap.push_back(inst);
+    }
+    for (auto& d : snap) {
+        if (!d->webview || d->captureInFlight) continue;
+        IStream* stream = nullptr;
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) continue;
+        d->captureInFlight = true;
+        std::weak_ptr<DuiInstance> weakD = d;
+        auto* handler = new CaptureHandler([weakD, stream](HRESULT hr) {
+            auto locked = weakD.lock();
+            if (locked) {
+                if (SUCCEEDED(hr)) {
+                    int w = 0, h = 0;
+                    std::vector<uint32_t> argb;
+                    if (DecodeIStreamPngToArgb(stream, w, h, argb)) {
+                        std::lock_guard<std::mutex> plk(locked->pixelMutex);
+                        locked->latest.w = w;
+                        locked->latest.h = h;
+                        locked->latest.argb = std::move(argb);
+                        ++locked->latest.revision;
+                    }
+                }
+                locked->captureInFlight = false;
+            }
+            stream->Release();
+        });
+        HRESULT chr = d->webview->CapturePreview(0, stream, handler);
+        handler->Release();
+        if (FAILED(chr)) {
+            d->captureInFlight = false;
+            stream->Release();
+        }
+    }
+}
+namespace {
+
 LRESULT CALLBACK NuiOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* impl = reinterpret_cast<NuiHost::Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -954,6 +1100,10 @@ LRESULT CALLBACK NuiOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
     if (msg == WM_TIMER && wParam == 1 && impl) {
         impl->UpdateOverlayRect();
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == 2 && impl) {
+        impl->CaptureAllDuis();
         return 0;
     }
     if (msg == WM_MOUSEACTIVATE && impl) {
@@ -1027,6 +1177,122 @@ LRESULT CALLBACK NuiOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 else if (ownerChanged) impl->SendFocusState();
             } else if (m.kind == 3) {
                 impl->UpdateOverlayRect();
+            } else if (m.kind == 6) {
+                if (!impl->env) continue;
+                std::shared_ptr<NuiHost::Impl::DuiInstance> inst;
+                {
+                    std::lock_guard<std::mutex> dlk(impl->duiMapMutex);
+                    auto dit = impl->duis.find(m.duiId);
+                    if (dit != impl->duis.end()) inst = dit->second;
+                }
+                if (!inst) continue;
+                inst->hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    L"FourMNuiOverlayClass", L"FourMDUI",
+                    WS_POPUP,
+                    -32000, -32000, inst->w, inst->h,
+                    nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                if (inst->hwnd) {
+                    SetLayeredWindowAttributes(inst->hwnd, 0, 255, LWA_ALPHA);
+                    ShowWindow(inst->hwnd, SW_SHOWNOACTIVATE);
+                    std::weak_ptr<NuiHost::Impl::DuiInstance> weakInst = inst;
+                    auto* ctrlH = new CtrlHandler([impl, weakInst](HRESULT chr, ICoreWebView2Controller* ctrl) {
+                        auto locked = weakInst.lock();
+                        if (!locked || FAILED(chr) || !ctrl) return;
+                        locked->controller = ctrl;
+                        locked->controller->AddRef();
+                        RECT rc{0, 0, locked->w, locked->h};
+                        ctrl->put_Bounds(rc);
+                        ctrl->put_IsVisible(TRUE);
+                        ICoreWebView2Controller2* c2 = nullptr;
+                        if (SUCCEEDED(ctrl->QueryInterface(IID_ICoreWebView2Controller2_Local, reinterpret_cast<void**>(&c2))) && c2) {
+                            c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{0, 0, 0, 0});
+                            c2->Release();
+                        }
+                        ctrl->get_CoreWebView2(&locked->webview);
+                        if (locked->webview) {
+                            std::string fullUrl = impl->ResolveResourceUrl(locked->resName, locked->url);
+                            locked->webview->Navigate(Utf8ToWide(fullUrl).c_str());
+                            locked->loaded = true;
+                            for (const auto& pm : locked->pendingMsgs) {
+                                std::wstring wmsg = Utf8ToWide(pm);
+                                locked->webview->PostWebMessageAsJson(wmsg.c_str());
+                            }
+                            locked->pendingMsgs.clear();
+                        }
+                    });
+                    impl->env->CreateCoreWebView2Controller(inst->hwnd, ctrlH);
+                    ctrlH->Release();
+                }
+                if (!impl->duiTimerActive && impl->overlayHwnd) {
+                    SetTimer(impl->overlayHwnd, 2, 33, nullptr);
+                    impl->duiTimerActive = true;
+                }
+            } else if (m.kind == 7) {
+                std::shared_ptr<NuiHost::Impl::DuiInstance> inst;
+                {
+                    std::lock_guard<std::mutex> dlk(impl->duiMapMutex);
+                    auto dit = impl->duis.find(m.duiId);
+                    if (dit != impl->duis.end()) inst = dit->second;
+                }
+                if (inst) {
+                    inst->url = m.data;
+                    if (inst->webview) {
+                        std::string fullUrl = impl->ResolveResourceUrl(inst->resName, m.data);
+                        inst->webview->Navigate(Utf8ToWide(fullUrl).c_str());
+                    }
+                }
+            } else if (m.kind == 8) {
+                std::shared_ptr<NuiHost::Impl::DuiInstance> victim;
+                bool emptyNow = false;
+                {
+                    std::lock_guard<std::mutex> dlk(impl->duiMapMutex);
+                    auto dit = impl->duis.find(m.duiId);
+                    if (dit != impl->duis.end()) {
+                        victim = std::move(dit->second);
+                        impl->duis.erase(dit);
+                    }
+                    emptyNow = impl->duis.empty();
+                }
+                if (victim) {
+                    if (victim->webview) { victim->webview->Release(); victim->webview = nullptr; }
+                    if (victim->controller) { victim->controller->Close(); victim->controller->Release(); victim->controller = nullptr; }
+                    if (victim->hwnd) { DestroyWindow(victim->hwnd); victim->hwnd = nullptr; }
+                }
+                if (emptyNow && impl->duiTimerActive && impl->overlayHwnd) {
+                    KillTimer(impl->overlayHwnd, 2);
+                    impl->duiTimerActive = false;
+                }
+            } else if (m.kind == 9) {
+                std::shared_ptr<NuiHost::Impl::DuiInstance> inst;
+                {
+                    std::lock_guard<std::mutex> dlk(impl->duiMapMutex);
+                    auto dit = impl->duis.find(m.duiId);
+                    if (dit != impl->duis.end()) inst = dit->second;
+                }
+                if (inst) {
+                    if (inst->webview && inst->loaded) {
+                        inst->webview->PostWebMessageAsJson(Utf8ToWide(m.data).c_str());
+                    } else {
+                        inst->pendingMsgs.push_back(m.data);
+                    }
+                }
+            } else if (m.kind == 10) {
+                std::vector<std::shared_ptr<NuiHost::Impl::DuiInstance>> victims;
+                {
+                    std::lock_guard<std::mutex> dlk(impl->duiMapMutex);
+                    for (auto& [did, inst] : impl->duis) victims.push_back(std::move(inst));
+                    impl->duis.clear();
+                }
+                for (auto& victim : victims) {
+                    if (victim->webview) { victim->webview->Release(); victim->webview = nullptr; }
+                    if (victim->controller) { victim->controller->Close(); victim->controller->Release(); victim->controller = nullptr; }
+                    if (victim->hwnd) { DestroyWindow(victim->hwnd); victim->hwnd = nullptr; }
+                }
+                if (impl->duiTimerActive && impl->overlayHwnd) {
+                    KillTimer(impl->overlayHwnd, 2);
+                    impl->duiTimerActive = false;
+                }
             }
         }
         return 0;
@@ -1060,6 +1326,9 @@ bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback, FrameLoadedHandler
 
     impl_->uiThread = std::thread([this]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        Gdiplus::GdiplusStartupInput gdiInput;
+        ULONG_PTR gdiToken = 0;
+        bool gdiOk = (Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr) == Gdiplus::Ok);
 
         HMODULE ebv = LoadEmbeddedWebViewDll();
         if (!ebv) {
@@ -1212,10 +1481,24 @@ bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback, FrameLoadedHandler
         }
 
         while (impl_->cursorAdjust > 0) { ShowCursor(FALSE); --impl_->cursorAdjust; }
+        {
+            std::vector<std::shared_ptr<Impl::DuiInstance>> victims;
+            {
+                std::lock_guard<std::mutex> dlk(impl_->duiMapMutex);
+                for (auto& [did, inst] : impl_->duis) victims.push_back(std::move(inst));
+                impl_->duis.clear();
+            }
+            for (auto& victim : victims) {
+                if (victim->webview) { victim->webview->Release(); victim->webview = nullptr; }
+                if (victim->controller) { victim->controller->Close(); victim->controller->Release(); victim->controller = nullptr; }
+                if (victim->hwnd) { DestroyWindow(victim->hwnd); victim->hwnd = nullptr; }
+            }
+        }
         if (impl_->webview) { impl_->webview->Release(); impl_->webview = nullptr; }
         if (impl_->controller) { impl_->controller->Close(); impl_->controller->Release(); impl_->controller = nullptr; }
         if (impl_->env) { impl_->env->Release(); impl_->env = nullptr; }
         if (impl_->overlayHwnd) { DestroyWindow(impl_->overlayHwnd); impl_->overlayHwnd = nullptr; }
+        if (gdiOk) Gdiplus::GdiplusShutdown(gdiToken);
         CoUninitialize();
     });
     return true;
@@ -1270,6 +1553,89 @@ void NuiHost::SyncBounds(bool nativeMenuOpen) {
     if (!impl_ || !impl_->running.load()) return;
     impl_->nativeMenuOpen.store(nativeMenuOpen);
     impl_->Enqueue({3, "", "", false, false});
+}
+
+uint32_t NuiHost::CreateDui(const std::string& resName, const std::string& url, int width, int height) {
+    if (!impl_ || !impl_->running.load()) return 0;
+    uint32_t id = impl_->nextDuiId.fetch_add(1);
+    auto inst = std::make_shared<Impl::DuiInstance>();
+    inst->id = id;
+    inst->resName = resName;
+    inst->url = url;
+    inst->w = std::clamp(width, 64, 1024);
+    inst->h = std::clamp(height, 64, 1024);
+    {
+        std::lock_guard<std::mutex> dlk(impl_->duiMapMutex);
+        impl_->duis[id] = inst;
+    }
+    Impl::PendingMsg pm{};
+    pm.kind = 6;
+    pm.duiId = id;
+    pm.resName = resName;
+    pm.data = url;
+    pm.w = inst->w;
+    pm.h = inst->h;
+    impl_->Enqueue(std::move(pm));
+    return id;
+}
+
+void NuiHost::SetDuiUrl(uint32_t duiId, const std::string& url) {
+    if (!impl_ || !duiId) return;
+    Impl::PendingMsg pm{};
+    pm.kind = 7;
+    pm.duiId = duiId;
+    pm.data = url;
+    impl_->Enqueue(std::move(pm));
+}
+
+void NuiHost::DestroyDui(uint32_t duiId) {
+    if (!impl_ || !duiId) return;
+    Impl::PendingMsg pm{};
+    pm.kind = 8;
+    pm.duiId = duiId;
+    impl_->Enqueue(std::move(pm));
+}
+
+void NuiHost::SendDuiMessage(uint32_t duiId, const std::string& jsonPayload) {
+    if (!impl_ || !duiId) return;
+    Impl::PendingMsg pm{};
+    pm.kind = 9;
+    pm.duiId = duiId;
+    pm.data = jsonPayload;
+    impl_->Enqueue(std::move(pm));
+}
+
+void NuiHost::ClearDuis() {
+    if (!impl_) return;
+    Impl::PendingMsg pm{};
+    pm.kind = 10;
+    impl_->Enqueue(std::move(pm));
+}
+
+bool NuiHost::HasDui(uint32_t duiId) const {
+    if (!impl_ || !duiId) return false;
+    std::lock_guard<std::mutex> dlk(impl_->duiMapMutex);
+    return impl_->duis.count(duiId) > 0;
+}
+
+bool NuiHost::CopyDuiFrameIfNewer(uint32_t duiId, uint64_t& inOutRev, int& outW, int& outH, std::vector<uint32_t>& outArgb) const {
+    if (!impl_ || !duiId) return false;
+    std::shared_ptr<Impl::DuiInstance> inst;
+    {
+        std::lock_guard<std::mutex> dlk(impl_->duiMapMutex);
+        auto it = impl_->duis.find(duiId);
+        if (it == impl_->duis.end()) return false;
+        inst = it->second;
+    }
+    std::lock_guard<std::mutex> plk(inst->pixelMutex);
+    if (inst->latest.revision == 0 || inst->latest.revision == inOutRev || inst->latest.argb.empty()) {
+        return false;
+    }
+    inOutRev = inst->latest.revision;
+    outW = inst->latest.w;
+    outH = inst->latest.h;
+    outArgb = inst->latest.argb;
+    return true;
 }
 
 } // namespace fourm::client

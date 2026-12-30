@@ -39,6 +39,8 @@ enum class PacketType : uint8_t {
     CloneBatch       = 44,
     BaselineAck      = 45,
     BaselineReq      = 46,
+    StateBagUpdate   = 47,
+    RoutingBucket    = 48,
 };
 
 enum PacketFlags : uint8_t {

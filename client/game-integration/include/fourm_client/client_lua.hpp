@@ -26,6 +26,8 @@ struct ClientLuaThread {
 class ClientLuaRuntime {
 public:
     using SendServerEventFn = std::function<void(const std::string& eventName, const std::string& jsonArgs)>;
+    using SendStateBagFn = std::function<void(const std::string& bagName, const std::string& key, const std::string& valJson, bool replicated)>;
+    using RoutingBucketFn = std::function<uint32_t()>;
 
     explicit ClientLuaRuntime(GTAIVAdapter& adapter);
     ~ClientLuaRuntime();
@@ -36,7 +38,15 @@ public:
     bool RunString(const std::string& code, const std::string& chunkName = "inline");
     void Tick(uint64_t nowMs);
     void DispatchNetEvent(const std::string& eventName, const std::string& jsonArgs, const std::string& resourceFilter = "");
+    void DispatchStateBagChange(const std::string& bagName, const std::string& key, const std::string& valJson, bool replicated);
     void SetSendServerEventCallback(SendServerEventFn cb) { sendServerEvent_ = std::move(cb); }
+    void SetSendStateBagCallback(SendStateBagFn cb) { sendStateBag_ = std::move(cb); }
+    void SetRoutingBucketQueryCallback(RoutingBucketFn cb) { getRoutingBucket_ = std::move(cb); }
+    void SetLocalStateBag(const std::string& bagName, const std::string& key, const std::string& valJson, bool replicated);
+    std::string GetLocalStateBag(const std::string& bagName, const std::string& key) const;
+    uint32_t QueryRoutingBucket() const { return getRoutingBucket_ ? getRoutingBucket_() : 0; }
+    uint32_t AddStateBagChangeHandler(const std::string& keyFilter, const std::string& bagFilter, int ref);
+    bool RemoveStateBagChangeHandler(uint32_t cookie);
 
     void SetLocalPlayerInfo(uint16_t id, const std::string& name);
     bool EnsureNuiInitialized();
@@ -86,9 +96,21 @@ private:
     std::unordered_map<std::string, std::vector<EventHandler>> eventHandlers_;
     std::unordered_map<std::string, int> nuiCallbacks_;
     std::unordered_map<std::string, int> commands_;
+    struct StateBagHandler {
+        uint32_t cookie = 0;
+        std::string keyFilter;
+        std::string bagFilter;
+        std::string owner;
+        int ref = -1;
+    };
+    std::vector<StateBagHandler> stateBagHandlers_;
+    uint32_t nextStateBagCookie_ = 1;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> localStateBags_;
     std::mutex nuiCbMutex_;
     std::vector<PendingNuiCb> pendingNuiCbs_;
     SendServerEventFn sendServerEvent_;
+    SendStateBagFn sendStateBag_;
+    RoutingBucketFn getRoutingBucket_;
     uint16_t localPlayerId_ = 0;
     std::string localPlayerName_ = "Player";
     std::string currentResource_ = "fourm";

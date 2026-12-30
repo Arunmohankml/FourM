@@ -871,6 +871,149 @@ int Lua_GetPlayerServerId(lua_State* L) {
     return 1;
 }
 
+int Lua_ClientGetRoutingBucket(lua_State* L) {
+    auto* clr = GetCLR(L);
+    lua_pushinteger(L, clr ? static_cast<lua_Integer>(clr->QueryRoutingBucket()) : 0);
+    return 1;
+}
+
+int Lua_ClientSetStateBagRaw(lua_State* L) {
+    const char* bag = luaL_checkstring(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    std::string valJson = lua_isnil(L, 3) ? "null" : ClientLuaToJson(L, 3).dump();
+    bool replicated = lua_isnoneornil(L, 4) ? false : (lua_toboolean(L, 4) != 0);
+    if (auto* clr = GetCLR(L)) clr->SetLocalStateBag(bag, key, valJson, replicated);
+    return 0;
+}
+
+void PushJsonToClientLua(lua_State* L, const nlohmann::json& j, int depth);
+
+int Lua_ClientGetStateBagRaw(lua_State* L) {
+    const char* bag = luaL_checkstring(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    if (auto* clr = GetCLR(L)) {
+        std::string v = clr->GetLocalStateBag(bag, key);
+        if (!v.empty() && v != "null") {
+            auto j = nlohmann::json::parse(v, nullptr, false);
+            if (!j.is_discarded()) {
+                PushJsonToClientLua(L, j, 0);
+                return 1;
+            }
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int Lua_ClientAddStateBagChangeHandler(lua_State* L) {
+    std::string keyFilter = lua_isnil(L, 1) ? "" : luaL_checkstring(L, 1);
+    std::string bagFilter = lua_isnil(L, 2) ? "" : luaL_checkstring(L, 2);
+    luaL_checktype(L, 3, LUA_TFUNCTION);
+    lua_pushvalue(L, 3);
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    uint32_t cookie = 0;
+    if (auto* clr = GetCLR(L)) cookie = clr->AddStateBagChangeHandler(keyFilter, bagFilter, ref);
+    lua_pushinteger(L, static_cast<lua_Integer>(cookie));
+    return 1;
+}
+
+int Lua_ClientRemoveStateBagChangeHandler(lua_State* L) {
+    uint32_t cookie = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    bool ok = false;
+    if (auto* clr = GetCLR(L)) ok = clr->RemoveStateBagChangeHandler(cookie);
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+int Lua_CreateDui(lua_State* L) {
+    auto* clr = GetCLR(L);
+    if (!clr || !clr->EnsureNuiInitialized()) { lua_pushinteger(L, 0); return 1; }
+    const char* url = luaL_checkstring(L, 1);
+    int w = static_cast<int>(luaL_optinteger(L, 2, 512));
+    int h = static_cast<int>(luaL_optinteger(L, 3, 512));
+    uint32_t id = clr->Nui().CreateDui(clr->CurrentResource(), url ? url : "", w, h);
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    return 1;
+}
+
+int Lua_SetDuiUrl(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const char* url = luaL_checkstring(L, 2);
+    if (clr && id && url) clr->Nui().SetDuiUrl(id, url);
+    return 0;
+}
+
+int Lua_DestroyDui(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    if (clr && id) {
+        clr->Adapter().RemoveDuiVisual(id);
+        clr->Nui().DestroyDui(id);
+    }
+    return 0;
+}
+
+int Lua_SendDuiMessage(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    if (!clr || !id) return 0;
+    std::string payload = "{}";
+    if (lua_type(L, 2) == LUA_TSTRING) payload = lua_tostring(L, 2);
+    else if (lua_type(L, 2) == LUA_TTABLE) payload = ClientLuaToJson(L, 2).dump();
+    clr->Nui().SendDuiMessage(id, payload);
+    return 0;
+}
+
+int Lua_DrawDui3D(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    if (!clr || !id) return 0;
+    Vec3 pos{static_cast<float>(luaL_checknumber(L, 2)),
+             static_cast<float>(luaL_checknumber(L, 3)),
+             static_cast<float>(luaL_checknumber(L, 4))};
+    float w = static_cast<float>(luaL_optnumber(L, 5, 1.5));
+    float h = static_cast<float>(luaL_optnumber(L, 6, 0.9));
+    Vec3 rot{static_cast<float>(luaL_optnumber(L, 7, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 8, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 9, 0.0))};
+    float alpha = static_cast<float>(luaL_optnumber(L, 10, 1.0));
+    clr->Adapter().SubmitDui3D(id, pos, w, h, rot, alpha);
+    return 0;
+}
+
+int Lua_AttachDuiToVehicle(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    uint32_t car = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+    if (!clr || !id || !car) return 0;
+    Vec3 off{static_cast<float>(luaL_optnumber(L, 3, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 4, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 5, 1.2))};
+    float w = static_cast<float>(luaL_optnumber(L, 6, 1.2));
+    float h = static_cast<float>(luaL_optnumber(L, 7, 0.7));
+    Vec3 rot{static_cast<float>(luaL_optnumber(L, 8, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 9, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 10, 0.0))};
+    float alpha = static_cast<float>(luaL_optnumber(L, 11, 1.0));
+    clr->Adapter().AttachDuiToVehicle(id, car, off, w, h, rot, alpha);
+    return 0;
+}
+
+int Lua_DetachDui(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    if (clr && id) clr->Adapter().DetachDui(id);
+    return 0;
+}
+
+int Lua_IsDuiAvailable(lua_State* L) {
+    auto* clr = GetCLR(L);
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, (clr && id && clr->Nui().HasDui(id)) ? 1 : 0);
+    return 1;
+}
+
 int Lua_GetPlayerChar(lua_State* L) {
     auto* clr = GetCLR(L);
     if (!clr) { lua_pushinteger(L, 0); return 1; }
@@ -980,6 +1123,19 @@ static void RestoreFourMGlobals(lua_State* L) {
     lua_register(L, "GetPlayerServerId", Lua_GetPlayerServerId);
     lua_register(L, "GetHashKey", Lua_GetHashKey);
     lua_register(L, "GetGameTimer", Lua_GetGameTimer);
+    lua_register(L, "GetPlayerRoutingBucket", Lua_ClientGetRoutingBucket);
+    lua_register(L, "__fourmSetStateBag", Lua_ClientSetStateBagRaw);
+    lua_register(L, "__fourmGetStateBag", Lua_ClientGetStateBagRaw);
+    lua_register(L, "AddStateBagChangeHandler", Lua_ClientAddStateBagChangeHandler);
+    lua_register(L, "RemoveStateBagChangeHandler", Lua_ClientRemoveStateBagChangeHandler);
+    lua_register(L, "CreateDui", Lua_CreateDui);
+    lua_register(L, "SetDuiUrl", Lua_SetDuiUrl);
+    lua_register(L, "DestroyDui", Lua_DestroyDui);
+    lua_register(L, "SendDuiMessage", Lua_SendDuiMessage);
+    lua_register(L, "DrawDui3D", Lua_DrawDui3D);
+    lua_register(L, "AttachDuiToVehicle", Lua_AttachDuiToVehicle);
+    lua_register(L, "DetachDui", Lua_DetachDui);
+    lua_register(L, "IsDuiAvailable", Lua_IsDuiAvailable);
 }
 
 } // namespace
@@ -1052,6 +1208,19 @@ bool ClientLuaRuntime::Init(const std::string& nativesLuaPath) {
     lua_register(L_, "GetPlayerServerId", Lua_GetPlayerServerId);
     lua_register(L_, "GetHashKey", Lua_GetHashKey);
     lua_register(L_, "GetGameTimer", Lua_GetGameTimer);
+    lua_register(L_, "GetPlayerRoutingBucket", Lua_ClientGetRoutingBucket);
+    lua_register(L_, "__fourmSetStateBag", Lua_ClientSetStateBagRaw);
+    lua_register(L_, "__fourmGetStateBag", Lua_ClientGetStateBagRaw);
+    lua_register(L_, "AddStateBagChangeHandler", Lua_ClientAddStateBagChangeHandler);
+    lua_register(L_, "RemoveStateBagChangeHandler", Lua_ClientRemoveStateBagChangeHandler);
+    lua_register(L_, "CreateDui", Lua_CreateDui);
+    lua_register(L_, "SetDuiUrl", Lua_SetDuiUrl);
+    lua_register(L_, "DestroyDui", Lua_DestroyDui);
+    lua_register(L_, "SendDuiMessage", Lua_SendDuiMessage);
+    lua_register(L_, "DrawDui3D", Lua_DrawDui3D);
+    lua_register(L_, "AttachDuiToVehicle", Lua_AttachDuiToVehicle);
+    lua_register(L_, "DetachDui", Lua_DetachDui);
+    lua_register(L_, "IsDuiAvailable", Lua_IsDuiAvailable);
 
     // json global table
     lua_newtable(L_);
@@ -1089,6 +1258,42 @@ bool ClientLuaRuntime::Init(const std::string& nativesLuaPath) {
                 t[r][name] = fn
             end
         })
+        local function __MakeClientStateBag(bagName, isGlobal)
+            local bag = {}
+            function bag:set(key, value, replicated)
+                if isGlobal then return end
+                if replicated == nil then replicated = false end
+                __fourmSetStateBag(bagName, tostring(key), value, replicated)
+            end
+            function bag:get(key)
+                return __fourmGetStateBag(bagName, tostring(key))
+            end
+            return setmetatable(bag, {
+                __index = function(_, k)
+                    return __fourmGetStateBag(bagName, tostring(k))
+                end,
+                __newindex = function(_, k, v)
+                    if isGlobal then return end
+                    __fourmSetStateBag(bagName, tostring(k), v, true)
+                end
+            })
+        end
+        GlobalState = __MakeClientStateBag("global", true)
+        function Player(id)
+            local num = tonumber(id) or 0
+            local sid = (num <= 0 or num == GetPlayerId()) and GetPlayerServerId(GetPlayerId()) or num
+            return { state = __MakeClientStateBag("player:" .. tostring(sid), false) }
+        end
+        function Entity(entOrNetId)
+            return { state = __MakeClientStateBag("entity:" .. tostring(tonumber(entOrNetId) or 0), false) }
+        end
+        LocalPlayer = setmetatable({}, {
+            __index = function(_, k)
+                if k == "state" then
+                    return Player(GetPlayerServerId(GetPlayerId())).state
+                end
+            end
+        })
     )LUA", "fourm_exports_init");
 
     std::string resolvedNatives = nativesLuaPath;
@@ -1113,10 +1318,14 @@ bool ClientLuaRuntime::Init(const std::string& nativesLuaPath) {
 void ClientLuaRuntime::Shutdown() {
     adapter_.hasHtmlChat = false;
     adapter_.SetNuiMouseActive(false);
+    adapter_.ClearDuiVisuals();
     if (nuiInitialized_) {
+        nui_.ClearDuis();
         nui_.SetFocus(false, false, "");
         nui_.ClearResourcePages();
     }
+    stateBagHandlers_.clear();
+    localStateBags_.clear();
     resourcesLoaded_ = false;
     focusedResource_.clear();
     focusedHasKeyboard_ = focusedHasCursor_ = false;
@@ -1224,6 +1433,10 @@ bool ClientLuaRuntime::ExecuteClientCommand(const std::string& cmdLine) {
     if (cmd.empty()) return false;
     std::string lower = cmd;
     for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "netgraph" || lower == "resmon") {
+        adapter_.ToggleNetgraph();
+        return true;
+    }
     auto it = commands_.find(lower);
     if (it == commands_.end()) return false;
 
@@ -1292,6 +1505,11 @@ bool ClientLuaRuntime::EnsureNuiInitialized() {
                 adapter_.SetLauncherFrameLoaded(true);
             }
         });
+    if (nuiInitialized_) {
+        adapter_.SetDuiFrameFetcher([this](uint32_t duiId, uint64_t& rev, int& w, int& h, std::vector<uint32_t>& argb) {
+            return nui_.CopyDuiFrameIfNewer(duiId, rev, w, h, argb);
+        });
+    }
     return nuiInitialized_;
 }
 
@@ -1594,6 +1812,27 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
     insideTick_ = false;
     nextThreadWake_=pendingThreads_.empty() ? nextWake : 0;
     if (!profileSince_) profileSince_=nowMs;
+    static uint64_t s_resmonSince = 0;
+    if (!s_resmonSince) s_resmonSince = nowMs;
+    if (nowMs - s_resmonSince >= 500) {
+        std::vector<std::pair<std::string, LuaCost>> sorted(luaCosts_.begin(), luaCosts_.end());
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            return a.second.micros > b.second.micros;
+        });
+        double secs = std::max(0.1, (nowMs - profileSince_) * 0.001);
+        std::vector<std::string> lines;
+        for (size_t k = 0; k < std::min<size_t>(6, sorted.size()); ++k) {
+            char buf[128];
+            double msPerSec = (sorted[k].second.micros * 0.001) / secs;
+            double avgUs = sorted[k].second.calls ? (double(sorted[k].second.micros) / sorted[k].second.calls) : 0.0;
+            std::snprintf(buf, sizeof(buf), "%-22s %5.2f ms/s | %4.0f us/call (max %lluus)",
+                          sorted[k].first.substr(0, 22).c_str(), msPerSec, avgUs,
+                          static_cast<unsigned long long>(sorted[k].second.worst));
+            lines.emplace_back(buf);
+        }
+        adapter_.SetResmonLines(lines);
+        s_resmonSince = nowMs;
+    }
     if(nowMs-profileSince_>=5000) {
         for(const auto& [name,c]:luaCosts_) {
             if(c.micros>=20000 || c.worst>=5000)
@@ -1710,6 +1949,86 @@ static void RestoreFourMGlobals(lua_State* L) {
     lua_register(L, "GetPlayerServerId", Lua_GetPlayerServerId);
     lua_register(L, "GetHashKey", Lua_GetHashKey);
     lua_register(L, "GetGameTimer", Lua_GetGameTimer);
+    lua_register(L, "GetPlayerRoutingBucket", Lua_ClientGetRoutingBucket);
+    lua_register(L, "__fourmSetStateBag", Lua_ClientSetStateBagRaw);
+    lua_register(L, "__fourmGetStateBag", Lua_ClientGetStateBagRaw);
+    lua_register(L, "AddStateBagChangeHandler", Lua_ClientAddStateBagChangeHandler);
+    lua_register(L, "RemoveStateBagChangeHandler", Lua_ClientRemoveStateBagChangeHandler);
+    lua_register(L, "CreateDui", Lua_CreateDui);
+    lua_register(L, "SetDuiUrl", Lua_SetDuiUrl);
+    lua_register(L, "DestroyDui", Lua_DestroyDui);
+    lua_register(L, "SendDuiMessage", Lua_SendDuiMessage);
+    lua_register(L, "DrawDui3D", Lua_DrawDui3D);
+    lua_register(L, "AttachDuiToVehicle", Lua_AttachDuiToVehicle);
+    lua_register(L, "DetachDui", Lua_DetachDui);
+    lua_register(L, "IsDuiAvailable", Lua_IsDuiAvailable);
+}
+
+void ClientLuaRuntime::SetLocalStateBag(const std::string& bagName, const std::string& key,
+                                        const std::string& valJson, bool replicated) {
+    if (bagName.empty() || key.empty()) return;
+    if (replicated && sendStateBag_) {
+        sendStateBag_(bagName, key, valJson, true);
+    }
+    DispatchStateBagChange(bagName, key, valJson, replicated);
+}
+
+std::string ClientLuaRuntime::GetLocalStateBag(const std::string& bagName, const std::string& key) const {
+    auto bit = localStateBags_.find(bagName);
+    if (bit == localStateBags_.end()) return {};
+    auto kit = bit->second.find(key);
+    return (kit != bit->second.end()) ? kit->second : std::string{};
+}
+
+uint32_t ClientLuaRuntime::AddStateBagChangeHandler(const std::string& keyFilter, const std::string& bagFilter, int ref) {
+    uint32_t c = nextStateBagCookie_++;
+    stateBagHandlers_.push_back({c, keyFilter, bagFilter, currentResource_, ref});
+    return c;
+}
+
+bool ClientLuaRuntime::RemoveStateBagChangeHandler(uint32_t cookie) {
+    for (size_t i = 0; i < stateBagHandlers_.size(); ++i) {
+        if (stateBagHandlers_[i].cookie == cookie) {
+            if (L_) luaL_unref(L_, LUA_REGISTRYINDEX, stateBagHandlers_[i].ref);
+            stateBagHandlers_.erase(stateBagHandlers_.begin() + i);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClientLuaRuntime::DispatchStateBagChange(const std::string& bagName, const std::string& key,
+                                              const std::string& valJson, bool replicated) {
+    if (valJson.empty() || valJson == "null") {
+        auto bit = localStateBags_.find(bagName);
+        if (bit != localStateBags_.end()) {
+            bit->second.erase(key);
+            if (bit->second.empty()) localStateBags_.erase(bit);
+        }
+    } else {
+        localStateBags_[bagName][key] = valJson;
+    }
+    if (!L_ || stateBagHandlers_.empty()) return;
+    auto handlers = stateBagHandlers_;
+    nlohmann::json parsed = nlohmann::json::parse(valJson, nullptr, false);
+    for (const auto& h : handlers) {
+        if (!h.keyFilter.empty() && h.keyFilter != key) continue;
+        if (!h.bagFilter.empty() && bagName.rfind(h.bagFilter, 0) != 0 && h.bagFilter != bagName) continue;
+        lua_rawgeti(L_, LUA_REGISTRYINDEX, h.ref);
+        lua_pushstring(L_, bagName.c_str());
+        lua_pushstring(L_, key.c_str());
+        if (!parsed.is_discarded() && !parsed.is_null()) PushJsonToClientLua(L_, parsed, 0);
+        else lua_pushnil(L_);
+        lua_pushinteger(L_, 0);
+        lua_pushboolean(L_, replicated ? 1 : 0);
+        std::string previous = currentResource_;
+        currentResource_ = h.owner;
+        if (lua_pcall(L_, 5, 0, 0) != LUA_OK) {
+            GTAIVAdapter::Log("[StateBagErr][" + h.owner + "] " + lua_tostring(L_, -1));
+            lua_pop(L_, 1);
+        }
+        currentResource_ = previous;
+    }
 }
 
 } // namespace fourm::client

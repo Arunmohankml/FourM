@@ -2,6 +2,8 @@
 
 #include "common.hpp"
 #include "protocol.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -17,6 +19,7 @@ public:
     void WriteI8(int8_t v) { buf_.push_back(static_cast<uint8_t>(v)); }
 
     void WriteU16(uint16_t v) { WriteRaw(&v, sizeof(v)); }
+    void WriteI16(int16_t v) { WriteRaw(&v, sizeof(v)); }
     void WriteU32(uint32_t v) { WriteRaw(&v, sizeof(v)); }
     void WriteI32(int32_t v) { WriteRaw(&v, sizeof(v)); }
     void WriteF32(float v) { WriteRaw(&v, sizeof(v)); }
@@ -27,11 +30,47 @@ public:
         WriteF32(v.z);
     }
 
+    void WriteVec3Fixed16(const Vec3& v, float scale) {
+        auto qaxis = [&](float val) -> int16_t {
+            if (!std::isfinite(val) || scale <= 0.0f) return 0;
+            float scaled = std::clamp(val / scale, -32767.0f, 32767.0f);
+            return static_cast<int16_t>(std::lround(scaled));
+        };
+        WriteI16(qaxis(v.x));
+        WriteI16(qaxis(v.y));
+        WriteI16(qaxis(v.z));
+    }
+
     void WriteQuat(const Quat& q) {
         WriteF32(q.x);
         WriteF32(q.y);
         WriteF32(q.z);
         WriteF32(q.w);
+    }
+
+    // Smallest-Three 32-bit Quaternion Compression (2-bit max index + 3x10-bit signed [-511..511])
+    void WriteQuatCompressed(const Quat& in) {
+        Quat q = in.Normalized();
+        float c[4] = {q.x, q.y, q.z, q.w};
+        uint32_t maxIdx = 0;
+        float maxAbs = std::abs(c[0]);
+        for (uint32_t i = 1; i < 4; ++i) {
+            float a = std::abs(c[i]);
+            if (a > maxAbs) { maxAbs = a; maxIdx = i; }
+        }
+        if (c[maxIdx] < 0.0f) {
+            for (float& v : c) v = -v;
+        }
+        constexpr float invMax = 511.0f / 0.70710678f;
+        uint32_t packed = (maxIdx & 3u) << 30;
+        uint32_t shift = 20;
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i == maxIdx) continue;
+            int32_t qi = static_cast<int32_t>(std::lround(std::clamp(c[i] * invMax, -511.0f, 511.0f)));
+            packed |= (static_cast<uint32_t>(qi + 511) & 0x3FFu) << shift;
+            shift -= 10;
+        }
+        WriteU32(packed);
     }
 
     bool WriteString(const std::string& s, size_t maxLen = 512) {
@@ -158,6 +197,12 @@ public:
         return v;
     }
 
+    int16_t ReadI16() {
+        int16_t v = 0;
+        ReadRaw(&v, sizeof(v));
+        return v;
+    }
+
     uint32_t ReadU32() {
         uint32_t v = 0;
         ReadRaw(&v, sizeof(v));
@@ -184,6 +229,14 @@ public:
         return v;
     }
 
+    Vec3 ReadVec3Fixed16(float scale) {
+        return {
+            static_cast<float>(ReadI16()) * scale,
+            static_cast<float>(ReadI16()) * scale,
+            static_cast<float>(ReadI16()) * scale
+        };
+    }
+
     Quat ReadQuat() {
         Quat q;
         q.x = ReadF32();
@@ -191,6 +244,24 @@ public:
         q.z = ReadF32();
         q.w = ReadF32();
         return q;
+    }
+
+    Quat ReadQuatCompressed() {
+        uint32_t packed = ReadU32();
+        uint32_t maxIdx = (packed >> 30) & 3u;
+        constexpr float scale = 0.70710678f / 511.0f;
+        float c[4] = {};
+        uint32_t shift = 20;
+        float sumSq = 0.0f;
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i == maxIdx) continue;
+            int32_t qval = static_cast<int32_t>((packed >> shift) & 0x3FFu) - 511;
+            c[i] = static_cast<float>(qval) * scale;
+            sumSq += c[i] * c[i];
+            shift -= 10;
+        }
+        c[maxIdx] = std::sqrt(std::max(0.0f, 1.0f - sumSq));
+        return Quat{c[0], c[1], c[2], c[3]}.Normalized();
     }
 
     std::string ReadString(size_t maxLen = 512) {

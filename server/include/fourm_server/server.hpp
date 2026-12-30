@@ -33,6 +33,7 @@ struct ConnectedPlayer {
     uint32_t packetsThisSecond = 0;
     uint64_t rateWindowStartMs = 0;
     int permissionLevel = 0;
+    uint32_t routingBucket = 0;
     bool batches = false;
     bool replication = false;
     std::vector<uint8_t> batch;
@@ -86,6 +87,24 @@ public:
     const ServerConfig& Config() const { return cfg_; }
     uint16_t BoundPort() const { return cfg_.port; }
     const ReplicationWorld& Replication() const { return repWorld_; }
+    ResourceManager& Resources() { return resources_; }
+
+    // Routing Buckets & State Bags
+    void SetPlayerRoutingBucket(uint16_t playerId, uint32_t bucket);
+    uint32_t GetPlayerRoutingBucket(uint16_t playerId) const;
+    void SetEntityRoutingBucket(uint32_t netOrEntityId, uint32_t bucket);
+    uint32_t GetEntityRoutingBucket(uint32_t netOrEntityId) const;
+    void SetStateBag(const std::string& bagName, const std::string& key, const std::string& valJson,
+                     bool replicated, uint16_t sourcePlayer = INVALID_PLAYER_ID);
+    std::string GetStateBag(const std::string& bagName, const std::string& key) const;
+
+    // Bridge ambient shared-world peds & traffic into ReplicationWorld CloneBatch
+    bool IsPlayerReplication(uint16_t playerId) const;
+    void SyncWorldPedState(uint32_t pedId, uint16_t ownerId, uint32_t modelHash, const Vec3& pos, float heading,
+                           const Vec3& vel, float speed, uint16_t moveFlags, uint32_t aiTaskId, bool ragdoll, float health, bool dead);
+    void SyncWorldTrafficState(uint32_t worldId, uint16_t ownerId, uint32_t modelHash, const Vec3& pos, float heading,
+                               float pitch, float roll, const Vec3& vel, float health, uint16_t flags, uint16_t epoch);
+    void RemoveWorldEntity(const std::string& kind, uint32_t worldId);
 
 private:
     std::future<int> loginWork_;
@@ -167,6 +186,7 @@ private:
     uint64_t startTimeMs_ = 0, worldClockMs_ = 0;
     std::string mapname_ = "Liberty City";
     ReplicationWorld repWorld_;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> stateBags_;
 };
 
 } // namespace fourm::server

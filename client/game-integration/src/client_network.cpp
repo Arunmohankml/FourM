@@ -12,8 +12,11 @@ namespace fourm::client {
 ClientNetwork::ClientNetwork(GTAIVAdapter& adapter) : adapter_(adapter), lua_(adapter) {
     adapter_.SetChatSubmitCallback([this](const std::string& text) {
         if (!text.empty() && text[0] == '/') {
+            std::string lower = text;
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             std::lock_guard<std::mutex> qlk(luaQueueMutex_);
             pendingClientCommands_.push_back(text);
+            if (lower == "/netgraph" || lower == "/resmon") return;
         }
         SendChat(text);
     });
@@ -30,6 +33,13 @@ ClientNetwork::ClientNetwork(GTAIVAdapter& adapter) : adapter_(adapter), lua_(ad
         }
         QueueReliable(PacketType::NetEvent, w.Data());
     });
+    lua_.SetSendStateBagCallback([this](const std::string& bagName, const std::string& key, const std::string& valJson, bool) {
+        if (!connected_.load()) return;
+        ByteWriter w;
+        if (!w.WriteString(bagName, 64) || !w.WriteString(key, 64) || !w.WriteString(valJson, 2048)) return;
+        QueueReliable(PacketType::StateBagUpdate, w.Data());
+    });
+    lua_.SetRoutingBucketQueryCallback([this]() { return localRoutingBucket_.load(); });
     adapter_.SetGameTickCallback([this]() { TickLuaOnGameThread(); });
 }
 
@@ -93,9 +103,12 @@ void ClientNetwork::Disconnect() {
     {
         std::lock_guard lock(luaQueueMutex_);
         pendingNetEvents_.clear();
+        pendingStateBags_.clear();
+        pendingWorldMotions_.clear();
         pendingLoadResources_ = false;
         resetLua_ = true;
     }
+    localRoutingBucket_.store(0);
     {
         std::lock_guard lock(mutex_);
         for (const auto& [id, _] : remotePlayers_) adapter_.RemoveRemotePlayer(id);
@@ -411,6 +424,24 @@ void ClientNetwork::Tick() {
         if (rvi.ownerPlayerId == localPlayerId_) continue;
         VehicleStateSnapshot state;
         if (rvi.interp.Sample(nowMs, state)) adapter_.UpdateNetworkVehicle(state);
+    }
+    if (nowMs >= lastStatsMs_ + 500) {
+        static uint64_t s_prevTelemetryMs = 0;
+        static uint64_t s_prevBytesIn = 0, s_prevBytesOut = 0;
+        float winSec = s_prevTelemetryMs ? std::max(0.1f, (nowMs - s_prevTelemetryMs) * 0.001f) : 0.5f;
+        GTAIVAdapter::OverlayNetTelemetry tel{};
+        tel.rttMs = static_cast<uint32_t>(peer_.GetRttMs());
+        tel.retries = static_cast<uint32_t>(peer_.Retries());
+        tel.gaps = static_cast<uint32_t>(peer_.SequenceGaps());
+        tel.rxBytesPerSec = static_cast<uint32_t>((bytesIn_ >= s_prevBytesIn ? (bytesIn_ - s_prevBytesIn) : bytesIn_) / winSec);
+        tel.txBytesPerSec = static_cast<uint32_t>((bytesOut_ >= s_prevBytesOut ? (bytesOut_ - s_prevBytesOut) : bytesOut_) / winSec);
+        tel.clones = static_cast<uint32_t>(cloneStates_.size());
+        tel.remotePlayers = static_cast<uint32_t>(remotePlayers_.size());
+        tel.remoteVehicles = static_cast<uint32_t>(remoteVehicles_.size());
+        adapter_.SetNetworkTelemetry(tel);
+        s_prevTelemetryMs = nowMs;
+        s_prevBytesIn = bytesIn_;
+        s_prevBytesOut = bytesOut_;
     }
     if (nowMs >= lastStatsMs_ + 5000) {
         float window = lastStatsMs_ ? (nowMs - lastStatsMs_)*.001f : 5.f;
@@ -816,6 +847,20 @@ void ClientNetwork::ProcessIncoming(uint64_t nowMs) {
                 std::isfinite(impulse.x) && std::isfinite(impulse.y) && std::isfinite(impulse.z)) {
                 adapter_.PushIncomingImpact(attackerId, damage, weapon, hitKind, impulse);
             }
+        } else if (type == PacketType::StateBagUpdate) {
+            std::string bagName = r.ReadString(64);
+            std::string key = r.ReadString(64);
+            std::string valJson = r.ReadString(2048);
+            bool replicated = (r.ReadU8() != 0);
+            if (r.Ok() && !bagName.empty() && !key.empty()) {
+                std::lock_guard<std::mutex> qlk(luaQueueMutex_);
+                pendingStateBags_.push_back({std::move(bagName), std::move(key), std::move(valJson), replicated});
+            }
+        } else if (type == PacketType::RoutingBucket) {
+            uint32_t bucket = r.ReadU32();
+            if (r.Ok()) {
+                localRoutingBucket_.store(bucket);
+            }
         } else if (type == PacketType::Disconnect) {
             std::string reason = r.ReadString(128);
             connected_.store(false);
@@ -910,22 +955,41 @@ void ClientNetwork::ApplyCloneDeltaRecord(const uint8_t* data, size_t len, uint6
             cs.authorityEpoch = epoch;
             pendingBaselineAcks_[netId] = stateVer;
 
-            auto vit = remoteVehicles_.find(tmp.entityId);
-            if (vit == remoteVehicles_.end()) {
-                auto& rvi = remoteVehicles_[tmp.entityId];
-                rvi.ownerPlayerId = tmp.ownerPlayerId;
-                rvi.interp.Clear();
-                rvi.interp.Push(nowMs, tmp);
-                createVeh = true;
-                vehSnap = tmp;
-            } else {
-                if (ownerChanged) {
-                    vit->second.interp.Clear();
-                    vit->second.ownerPlayerId = tmp.ownerPlayerId;
-                    adapter_.SetLocalAuthority(tmp.entityId, tmp.ownerPlayerId == localPlayerId_);
-                }
+            if ((tmp.entityId & 0x08000000u) != 0) {
                 if (tmp.ownerPlayerId != localPlayerId_) {
-                    vit->second.interp.Push(nowMs, tmp);
+                    std::lock_guard<std::mutex> qlk(luaQueueMutex_);
+                    pendingWorldMotions_.push_back({
+                        tmp.entityId & 0x07FFFFFFu,
+                        tmp.extrasMask,
+                        tmp.position,
+                        tmp.rotation.z,
+                        tmp.velocity.Length(),
+                        false,
+                        tmp.velocity,
+                        tmp.rotation.x,
+                        tmp.rotation.y,
+                        tmp.health,
+                        tmp.flags
+                    });
+                }
+            } else {
+                auto vit = remoteVehicles_.find(tmp.entityId);
+                if (vit == remoteVehicles_.end()) {
+                    auto& rvi = remoteVehicles_[tmp.entityId];
+                    rvi.ownerPlayerId = tmp.ownerPlayerId;
+                    rvi.interp.Clear();
+                    rvi.interp.Push(nowMs, tmp);
+                    createVeh = true;
+                    vehSnap = tmp;
+                } else {
+                    if (ownerChanged) {
+                        vit->second.interp.Clear();
+                        vit->second.ownerPlayerId = tmp.ownerPlayerId;
+                        adapter_.SetLocalAuthority(tmp.entityId, tmp.ownerPlayerId == localPlayerId_);
+                    }
+                    if (tmp.ownerPlayerId != localPlayerId_) {
+                        vit->second.interp.Push(nowMs, tmp);
+                    }
                 }
             }
         } else if (et == NetEntityType::Ped) {
@@ -938,6 +1002,22 @@ void ClientNetwork::ApplyCloneDeltaRecord(const uint8_t* data, size_t len, uint6
                 cs.lastAppliedVersion = stateVer;
                 cs.authorityEpoch = epoch;
                 pendingBaselineAcks_[netId] = stateVer;
+                if (cs.ped.ownerPlayerId != localPlayerId_) {
+                    std::lock_guard<std::mutex> qlk(luaQueueMutex_);
+                    pendingWorldMotions_.push_back({
+                        cs.ped.entityId,
+                        cs.ped.aiTaskId,
+                        cs.ped.position,
+                        cs.ped.heading,
+                        cs.ped.speed,
+                        cs.ped.ragdoll,
+                        cs.ped.velocity,
+                        0.0f,
+                        0.0f,
+                        cs.ped.health,
+                        cs.ped.moveFlags
+                    });
+                }
             }
         } else if (et == NetEntityType::Object) {
             if (len < 21) return;
@@ -1019,6 +1099,8 @@ void ClientNetwork::TickLuaOnGameThread() {
     uint16_t pid = 0;
     std::string pname;
     std::vector<PendingNetEvent> events;
+    std::vector<PendingStateBag> bagUpdates;
+    std::vector<PendingWorldMotion> worldMotions;
     std::vector<std::string> cmds;
     {
         std::lock_guard<std::mutex> qlk(luaQueueMutex_);
@@ -1031,6 +1113,8 @@ void ClientNetwork::TickLuaOnGameThread() {
             pname = pendingLocalNameForLua_;
         }
         events.swap(pendingNetEvents_);
+        bagUpdates.swap(pendingStateBags_);
+        worldMotions.swap(pendingWorldMotions_);
         cmds.swap(pendingClientCommands_);
     }
 
@@ -1042,6 +1126,16 @@ void ClientNetwork::TickLuaOnGameThread() {
     if (doLoad) {
         lua_.SetLocalPlayerInfo(pid, pname);
         lua_.LoadDownloadedResources(cacheDir_);
+    }
+    for (const auto& sb : bagUpdates) {
+        lua_.DispatchStateBagChange(sb.bagName, sb.key, sb.valJson, sb.replicated);
+    }
+    for (const auto& wm : worldMotions) {
+        nlohmann::json args = nlohmann::json::array({
+            wm.worldId, wm.epoch, wm.pos.x, wm.pos.y, wm.pos.z, wm.heading, wm.speed, wm.ragdoll,
+            wm.vel.x, wm.vel.y, wm.vel.z, wm.pitch, wm.roll, wm.health, wm.flags
+        });
+        lua_.DispatchNetEvent("world:motion", args.dump(), "shared-world");
     }
     for (const auto& cmdLine : cmds) {
         lua_.ExecuteClientCommand(cmdLine);

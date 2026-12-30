@@ -354,7 +354,21 @@ static void TestLuaLifetime() {
     )") == LUA_OK);
     for (int i = 0; i < 4; ++i) rm.Tick(UdpSocket::NowMs() + i*20);
     assert(luaL_dostring(L, "assert(completed == 129)") == LUA_OK);
-    std::cout << "[PASS] TestLuaLifetime (nested timers, resume and array keys)\n";
+    // Test State Bags & GlobalState + Player(id).state + AddStateBagChangeHandler
+    assert(luaL_dostring(L, R"(
+        sbHits = 0
+        local cookie = AddStateBagChangeHandler('taxRate', 'global', function(bag, key, val)
+            if bag == 'global' and key == 'taxRate' and val == 15 then sbHits = sbHits + 1 end
+        end)
+        GlobalState.taxRate = 15
+        assert(GlobalState.taxRate == 15)
+        assert(RemoveStateBagChangeHandler(cookie))
+        GlobalState.taxRate = 20
+        assert(sbHits == 1)
+        Player(3).state:set('job', 'police', true)
+        assert(Player(3).state.job == 'police')
+    )") == LUA_OK);
+    std::cout << "[PASS] TestLuaLifetime (nested timers, resume, arrays, and State Bags)\n";
 }
 
 static void TestLiveServerTwoClients() {
@@ -797,8 +811,28 @@ void TestReplicationArchitecture() {
     assert(vxOut.windowBrokenMask == 0x0A && vxOut.extrasMask == 0x0015 &&
            vxOut.livery == 3 && vxOut.dirtLevel == 64 && vxOut.radioStation == 4);
 
+    // Quantization roundtrip: Smallest-Three Quaternion + Fixed16 Velocity
+    ByteWriter qw;
+    Quat origQ = Quat{0.18f, -0.34f, 0.55f, 0.74f}.Normalized();
+    qw.WriteQuatCompressed(origQ);
+    assert(qw.Data().size() == 4);
+    qw.WriteVec3Fixed16({28.5f, -14.25f, 3.75f}, 0.005f);
+    ByteReader qr(qw.Data().data(), qw.Data().size());
+    Quat recQ = qr.ReadQuatCompressed();
+    Vec3 recV = qr.ReadVec3Fixed16(0.005f);
+    float qDot = std::abs(origQ.x * recQ.x + origQ.y * recQ.y + origQ.z * recQ.z + origQ.w * recQ.w);
+    assert(qDot > 0.9995f);
+    assert(std::abs(recV.x - 28.5f) < 0.01f && std::abs(recV.y + 14.25f) < 0.01f);
+
+    // Routing bucket isolation check: entities in different buckets are culled cleanly
+    rw.SetEntityRoutingBucket(ReplicationWorld::PlayerNetId(2), 7);
+    ReplicationWorld::SyncOutput bOut;
+    rw.BuildClientSync(2, 1200, bOut);
+    assert(bOut.reliableCreates.empty() && !bOut.reliableRemoves.empty());
+    rw.SetEntityRoutingBucket(ReplicationWorld::PlayerNetId(2), 0);
+
     std::cout << "[Replication] SyncTree delta=" << dw.Data().size()
-              << "B, interest culling, stale-owner reject, migration epoch=" << ne->authorityEpoch << " PASS\n";
+              << "B, quat4B dot=" << qDot << ", buckets+interest+migration epoch=" << ne->authorityEpoch << " PASS\n";
 }
 
 int main() {

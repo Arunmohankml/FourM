@@ -84,6 +84,9 @@ public:
     void AddEventHandler(const std::string& name, int ref);
     void RegisterNetEvent(const std::string& name);
     void RegisterCommand(const std::string& name, int ref);
+    uint32_t AddStateBagChangeHandler(const std::string& keyFilter, const std::string& bagFilter, int ref);
+    bool RemoveStateBagChangeHandler(uint32_t cookie);
+    void DispatchStateBagChange(const std::string& bagName, const std::string& key, const std::string& valJson, bool replicated);
 
 private:
     bool ParseManifest(const std::string& manifestPath, ResourceManifest& out);
@@ -98,6 +101,15 @@ private:
     std::unordered_map<std::string, std::vector<LuaCallback>> eventHandlers_;
     std::unordered_map<std::string, bool> netEvents_;
     std::unordered_map<std::string, LuaCallback> commands_;
+    struct StateBagHandler {
+        uint32_t cookie = 0;
+        std::string keyFilter;
+        std::string bagFilter;
+        std::string resourceName;
+        int funcRef = -1;
+    };
+    std::vector<StateBagHandler> stateBagHandlers_;
+    uint32_t nextStateBagCookie_ = 1;
     std::vector<LuaThread> threads_;
     std::string currentLoadingResource_;
 };

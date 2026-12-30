@@ -68,9 +68,31 @@ private:
         std::string name;
         std::string jsonArgs;
     };
+    struct PendingStateBag {
+        std::string bagName;
+        std::string key;
+        std::string valJson;
+        bool replicated = true;
+    };
+    struct PendingWorldMotion {
+        uint32_t worldId = 0;
+        uint32_t epoch = 0;
+        Vec3 pos{};
+        float heading = 0.0f;
+        float speed = 0.0f;
+        bool ragdoll = false;
+        Vec3 vel{};
+        float pitch = 0.0f;
+        float roll = 0.0f;
+        float health = 100.0f;
+        uint16_t flags = 0;
+    };
     std::mutex luaQueueMutex_;
     std::vector<PendingNetEvent> pendingNetEvents_;
+    std::vector<PendingStateBag> pendingStateBags_;
+    std::vector<PendingWorldMotion> pendingWorldMotions_;
     std::vector<std::string> pendingClientCommands_;
+    std::atomic<uint32_t> localRoutingBucket_{0};
     bool pendingLoadResources_ = false;
     uint16_t pendingLocalIdForLua_ = 0;
     std::string pendingLocalNameForLua_;

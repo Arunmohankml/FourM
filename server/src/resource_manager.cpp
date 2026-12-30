@@ -539,6 +539,149 @@ int Lua_JsonDecode(lua_State* L) {
     }
     return 1;
 }
+
+int Lua_SetPlayerRoutingBucket(lua_State* L) {
+    uint16_t pid = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    uint32_t bucket = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+    if (auto* rm = GetRM(L)) rm->GetServer().SetPlayerRoutingBucket(pid, bucket);
+    return 0;
+}
+
+int Lua_GetPlayerRoutingBucket(lua_State* L) {
+    uint16_t pid = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    uint32_t bucket = 0;
+    if (auto* rm = GetRM(L)) bucket = rm->GetServer().GetPlayerRoutingBucket(pid);
+    lua_pushinteger(L, static_cast<lua_Integer>(bucket));
+    return 1;
+}
+
+int Lua_SetEntityRoutingBucket(lua_State* L) {
+    uint32_t nid = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    uint32_t bucket = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+    if (auto* rm = GetRM(L)) rm->GetServer().SetEntityRoutingBucket(nid, bucket);
+    return 0;
+}
+
+int Lua_GetEntityRoutingBucket(lua_State* L) {
+    uint32_t nid = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    uint32_t bucket = 0;
+    if (auto* rm = GetRM(L)) bucket = rm->GetServer().GetEntityRoutingBucket(nid);
+    lua_pushinteger(L, static_cast<lua_Integer>(bucket));
+    return 1;
+}
+
+int Lua_SetStateBagRaw(lua_State* L) {
+    const char* bag = luaL_checkstring(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    std::string valJson = lua_isnil(L, 3) ? "null" : LuaValueToJson(L, 3).dump();
+    bool replicated = lua_isnoneornil(L, 4) ? true : (lua_toboolean(L, 4) != 0);
+    if (auto* rm = GetRM(L)) {
+        rm->GetServer().SetStateBag(bag, key, valJson, replicated);
+        if (&rm->GetServer().Resources() != rm) {
+            rm->DispatchStateBagChange(bag, key, valJson, replicated);
+        }
+    }
+    return 0;
+}
+
+int Lua_GetStateBagRaw(lua_State* L) {
+    const char* bag = luaL_checkstring(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    if (auto* rm = GetRM(L)) {
+        std::string v = rm->GetServer().GetStateBag(bag, key);
+        if (!v.empty() && v != "null") {
+            auto j = nlohmann::json::parse(v, nullptr, false);
+            if (!j.is_discarded()) {
+                PushJsonToLua(L, j);
+                return 1;
+            }
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int Lua_AddStateBagChangeHandler(lua_State* L) {
+    std::string keyFilter = lua_isnil(L, 1) ? "" : luaL_checkstring(L, 1);
+    std::string bagFilter = lua_isnil(L, 2) ? "" : luaL_checkstring(L, 2);
+    luaL_checktype(L, 3, LUA_TFUNCTION);
+    lua_pushvalue(L, 3);
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    uint32_t cookie = 0;
+    if (auto* rm = GetRM(L)) cookie = rm->AddStateBagChangeHandler(keyFilter, bagFilter, ref);
+    lua_pushinteger(L, static_cast<lua_Integer>(cookie));
+    return 1;
+}
+
+int Lua_RemoveStateBagChangeHandler(lua_State* L) {
+    uint32_t cookie = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    bool ok = false;
+    if (auto* rm = GetRM(L)) ok = rm->RemoveStateBagChangeHandler(cookie);
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+int Lua_IsPlayerReplication(lua_State* L) {
+    uint16_t pid = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    bool rep = false;
+    if (auto* rm = GetRM(L)) rep = rm->GetServer().IsPlayerReplication(pid);
+    lua_pushboolean(L, rep ? 1 : 0);
+    return 1;
+}
+
+int Lua_SyncWorldPedState(lua_State* L) {
+    auto* rm = GetRM(L);
+    if (!rm) return 0;
+    uint32_t pedId = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    uint16_t owner = static_cast<uint16_t>(luaL_optinteger(L, 2, 0));
+    uint32_t model = static_cast<uint32_t>(luaL_optinteger(L, 3, 0));
+    Vec3 pos{static_cast<float>(luaL_optnumber(L, 4, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 5, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 6, 0.0))};
+    float heading = static_cast<float>(luaL_optnumber(L, 7, 0.0));
+    Vec3 vel{static_cast<float>(luaL_optnumber(L, 8, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 9, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 10, 0.0))};
+    float speed = static_cast<float>(luaL_optnumber(L, 11, 0.0));
+    uint16_t moveFlags = static_cast<uint16_t>(luaL_optinteger(L, 12, 0));
+    uint32_t aiTask = static_cast<uint32_t>(luaL_optinteger(L, 13, 0));
+    bool ragdoll = lua_toboolean(L, 14) != 0;
+    float hp = static_cast<float>(luaL_optnumber(L, 15, 100.0));
+    bool dead = hp <= 0.0f && hp >= 0.0f;
+    rm->GetServer().SyncWorldPedState(pedId, owner, model, pos, heading, vel, speed, moveFlags, aiTask, ragdoll, hp, dead);
+    return 0;
+}
+
+int Lua_SyncWorldTrafficState(lua_State* L) {
+    auto* rm = GetRM(L);
+    if (!rm) return 0;
+    uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    uint16_t owner = static_cast<uint16_t>(luaL_optinteger(L, 2, 0));
+    uint32_t model = static_cast<uint32_t>(luaL_optinteger(L, 3, 0));
+    Vec3 pos{static_cast<float>(luaL_optnumber(L, 4, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 5, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 6, 0.0))};
+    float heading = static_cast<float>(luaL_optnumber(L, 7, 0.0));
+    float pitch = static_cast<float>(luaL_optnumber(L, 8, 0.0));
+    float roll = static_cast<float>(luaL_optnumber(L, 9, 0.0));
+    Vec3 vel{static_cast<float>(luaL_optnumber(L, 10, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 11, 0.0)),
+             static_cast<float>(luaL_optnumber(L, 12, 0.0))};
+    float hp = static_cast<float>(luaL_optnumber(L, 13, 1000.0));
+    uint16_t flags = static_cast<uint16_t>(luaL_optinteger(L, 14, 0));
+    uint16_t epoch = static_cast<uint16_t>(luaL_optinteger(L, 15, 0));
+    rm->GetServer().SyncWorldTrafficState(id, owner, model, pos, heading, pitch, roll, vel, hp, flags, epoch);
+    return 0;
+}
+
+int Lua_RemoveWorldEntity(lua_State* L) {
+    auto* rm = GetRM(L);
+    if (!rm) return 0;
+    const char* kind = luaL_optstring(L, 1, "");
+    uint32_t id = static_cast<uint32_t>(luaL_optinteger(L, 2, 0));
+    if (kind && *kind && id) rm->GetServer().RemoveWorldEntity(kind, id);
+    return 0;
+}
 } // namespace
 
 ResourceManager::ResourceManager(Server& server) : server_(server) {}
@@ -604,6 +747,18 @@ bool ResourceManager::Init() {
     lua_register(L_, "RestartResource", Lua_RestartResource);
     lua_register(L_, "ExecuteCommand", Lua_ExecuteCommand);
     lua_register(L_, "GetResourceState", Lua_GetResourceState);
+    lua_register(L_, "SetPlayerRoutingBucket", Lua_SetPlayerRoutingBucket);
+    lua_register(L_, "GetPlayerRoutingBucket", Lua_GetPlayerRoutingBucket);
+    lua_register(L_, "SetEntityRoutingBucket", Lua_SetEntityRoutingBucket);
+    lua_register(L_, "GetEntityRoutingBucket", Lua_GetEntityRoutingBucket);
+    lua_register(L_, "__fourmSetStateBag", Lua_SetStateBagRaw);
+    lua_register(L_, "__fourmGetStateBag", Lua_GetStateBagRaw);
+    lua_register(L_, "AddStateBagChangeHandler", Lua_AddStateBagChangeHandler);
+    lua_register(L_, "RemoveStateBagChangeHandler", Lua_RemoveStateBagChangeHandler);
+    lua_register(L_, "IsPlayerReplication", Lua_IsPlayerReplication);
+    lua_register(L_, "SyncWorldPedState", Lua_SyncWorldPedState);
+    lua_register(L_, "SyncWorldTrafficState", Lua_SyncWorldTrafficState);
+    lua_register(L_, "RemoveWorldEntity", Lua_RemoveWorldEntity);
 
     // Global json library (compatible with CitizenMP / dkjson)
     lua_newtable(L_);
@@ -653,6 +808,31 @@ bool ResourceManager::Init() {
                 cb(0, "", {})
             end
         end
+        local function __MakeStateBag(bagName)
+            local bag = {}
+            function bag:set(key, value, replicated)
+                if replicated == nil then replicated = true end
+                __fourmSetStateBag(bagName, tostring(key), value, replicated)
+            end
+            function bag:get(key)
+                return __fourmGetStateBag(bagName, tostring(key))
+            end
+            return setmetatable(bag, {
+                __index = function(_, k)
+                    return __fourmGetStateBag(bagName, tostring(k))
+                end,
+                __newindex = function(_, k, v)
+                    __fourmSetStateBag(bagName, tostring(k), v, true)
+                end
+            })
+        end
+        GlobalState = __MakeStateBag("global")
+        function Player(id)
+            return { state = __MakeStateBag("player:" .. tostring(tonumber(id) or 0)) }
+        end
+        function Entity(netId)
+            return { state = __MakeStateBag("entity:" .. tostring(tonumber(netId) or 0)) }
+        end
     )lua");
 
     // Citizen namespace alias for FiveM/CitizenIV server script compatibility
@@ -670,6 +850,7 @@ void ResourceManager::Shutdown() {
     eventHandlers_.clear();
     commands_.clear();
     netEvents_.clear();
+    stateBagHandlers_.clear();
     resources_.clear();
     if (L_) {
         lua_close(L_);
@@ -718,6 +899,48 @@ void ResourceManager::RegisterNetEvent(const std::string& name) {
 
 void ResourceManager::RegisterCommand(const std::string& name, int ref) {
     commands_[name] = {currentLoadingResource_, ref};
+}
+
+uint32_t ResourceManager::AddStateBagChangeHandler(const std::string& keyFilter, const std::string& bagFilter, int ref) {
+    uint32_t c = nextStateBagCookie_++;
+    stateBagHandlers_.push_back({c, keyFilter, bagFilter, currentLoadingResource_, ref});
+    return c;
+}
+
+bool ResourceManager::RemoveStateBagChangeHandler(uint32_t cookie) {
+    for (size_t i = 0; i < stateBagHandlers_.size(); ++i) {
+        if (stateBagHandlers_[i].cookie == cookie) {
+            if (L_) luaL_unref(L_, LUA_REGISTRYINDEX, stateBagHandlers_[i].funcRef);
+            stateBagHandlers_.erase(stateBagHandlers_.begin() + i);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ResourceManager::DispatchStateBagChange(const std::string& bagName, const std::string& key,
+                                           const std::string& valJson, bool replicated) {
+    if (!L_ || stateBagHandlers_.empty()) return;
+    auto handlers = stateBagHandlers_;
+    nlohmann::json parsed = nlohmann::json::parse(valJson, nullptr, false);
+    for (const auto& h : handlers) {
+        if (!h.keyFilter.empty() && h.keyFilter != key) continue;
+        if (!h.bagFilter.empty() && bagName.rfind(h.bagFilter, 0) != 0 && h.bagFilter != bagName) continue;
+        lua_rawgeti(L_, LUA_REGISTRYINDEX, h.funcRef);
+        lua_pushstring(L_, bagName.c_str());
+        lua_pushstring(L_, key.c_str());
+        if (!parsed.is_discarded() && !parsed.is_null()) PushJsonToLua(L_, parsed);
+        else lua_pushnil(L_);
+        lua_pushinteger(L_, 0);
+        lua_pushboolean(L_, replicated ? 1 : 0);
+        auto prev = currentLoadingResource_;
+        currentLoadingResource_ = h.resourceName;
+        if (lua_pcall(L_, 5, 0, 0) != LUA_OK) {
+            Logger::Log(LogLevel::Error, "StateBag:" + h.resourceName, lua_tostring(L_, -1));
+            lua_pop(L_, 1);
+        }
+        currentLoadingResource_ = prev;
+    }
 }
 
 bool ResourceManager::ParseManifest(const std::string& manifestPath, ResourceManifest& out) {

@@ -351,6 +351,10 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | MTU-aware batching (`CloneBatch`, `StateBatch`) | ✅ | ✅ | ✅ | ✅ | Verified in `replication_lab.mjs` |
 | Entity IDs, ownership, epochs & migration | ✅ | ✅ | ✅ | ✅ | `ReplicationWorld` + `AuthorityChange` |
 | Sync-tree dirty bitmasks & delta serialization | ✅ | ✅ | ✅ | ✅ | `PSG_*` (`10` groups), `VSG_*` (`13` groups), `NSG_*`, `OSG_*` |
+| Packet quantization (Smallest-3 quat + Fixed16) | ✅ | ✅ | ✅ | ✅ | `WriteQuatCompressed` (4B) & `WriteVec3Fixed16` (6B) verified in `fourm_unit_tests` |
+| Routing Buckets & instanced entity culling | ✅ | ✅ | ✅ | ✅ | `SetPlayerRoutingBucket`, `SetEntityRoutingBucket`, `GetPlayerRoutingBucket` |
+| Replicated State Bags (`GlobalState`, `Player`, `Entity`) | ✅ | ✅ | ✅ | ✅ | `PacketType::StateBagUpdate`, `AddStateBagChangeHandler` (verified in `fourm_unit_tests`) |
+| `shared-world` NPC/traffic `CloneBatch` bridge | ✅ | ✅ | ✅ | ✅ | `SyncWorldPedState`/`SyncWorldTrafficState` streamed over unreliable `CloneBatch` |
 | Baseline recovery & reconciliation | ✅ | ✅ | ✅ | ✅ | `BaselineAck` / `BaselineReq` + `2500ms` refresh |
 | Snapshot interpolation & velocity extrapolation | ✅ | — | ✅ | ✅ | `MotionTrack` jitter buffer + `CheckedVelocity` |
 | Spatial hash grid & stream-in/out hysteresis | ✅ | ✅ | ✅ | ✅ | `100m` `SpatialGrid`, verified in `replication_lab.mjs` |
@@ -366,6 +370,7 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | Manifest parsing (`__resource.lua` / `fxmanifest.lua`) | ✅ | ✅ | ✅ | ✅ | Includes `files`, `map`, `data_file`, `exports`, `[category]` folders |
 | Dependency ordering, HTTP download & FNV-1a verification | ✅ | ✅ | ✅ | ✅ | `HttpDiscoveryServer` + `FourMLauncher` cache check |
 | Custom `.wft` vehicle & `.wtd` texture streaming | ✅ | ✅ | ✅ | ✅ | `ResourceManager` `stream/` scanner + `rage::fiPackfile` `RSC\x05` hook |
+| GTA IV 1.0.7.0 Pool & Memory Expander | — | — | ✅ | 🟡 | Runtime `nomemrestrict` + expanded `VehicleStruct`/`Vehicles`/`Object`/`Task`/`PtrNode` pools |
 | Isolated per-resource Lua `_ENV` & `exports[][]` | — | ✅ | ✅ | ✅ | Clean multi-resource isolation |
 
 ---
@@ -377,6 +382,7 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | Connection, player names, IDs, ping, scoreboard, chat | ✅ | ✅ | ✅ | ✅ | Native HUD + HTML chat/UI |
 | Pause menu without freezing shared world | — | — | ✅ | ✅ | `CTimer::m_UserPause = 0` + live 3D Settings background |
 | NUI focus & resource-scoped UI lifecycle | — | 🔌 | ✅ | ✅ | WebView2 `NuiHost` + script focus locks |
+| 3D In-World WebView2 DUI (`CreateDui` / `DrawDui3D`) | — | — | ✅ | 🟡 | Offscreen `CapturePreview` + DX9 perspective quad (`AttachDuiToVehicle` supported); live render pending in-game test |
 
 ---
 
@@ -410,4 +416,6 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | Automated unit & C++ replication tests | — | ✅ | ✅ | ✅ | `fourm_unit_tests` (`ctest` 100% pass) |
 | Automated headless multi-client sync labs | — | ✅ | ✅ | ✅ | `tests/sync_lab.mjs` (6 suites) & `tests/replication_lab.mjs` |
 | Packet-loss & reorder simulation | — | ✅ | ✅ | ✅ | Built into `sync_lab.mjs` & `test_protocol.cpp` |
-| Interactive runtime sync inspector UI / chaos netem | ⬜ | ⬜ | ⬜ | ⬜ | On-screen F-key inspector & live latency injector planned |
+| SEH Minidump Crash Catcher & Native Trace | — | — | ✅ | 🟡 | `MiniDumpWriteDump` (`fourm_crash_*.dmp` + `FourM_Crash.txt` w/ `syncPhase` + `lastNativeHash`) |
+| Live `F9` Netgraph & Resource Monitor (`resmon`) | — | — | ✅ | 🟡 | `VK_F9` / `/netgraph` / `/resmon` DX9 overlay (RTT, loss/retry, TX/RX KB/s, per-resource Lua CPU); live visual check pending |
+| Client render performance monitor | — | — | ✅ | 🟡 | F8 `/stats` toggles frame rate, mean and peak intervals, and counts intervals of at least 33.33 ms. Each game launch writes `fourm_perf_<timestamp>_<pid>.log` beside the client log. Live overlay verification pending. |

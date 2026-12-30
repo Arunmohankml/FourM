@@ -38,15 +38,74 @@ static void LogExceptionRecord(const char* tag, PEXCEPTION_POINTERS ep) {
     char buf[512];
     std::snprintf(buf, sizeof(buf),
         "[%s] code=0x%08lX mod=%s+0x%08X addr=0x%08X (gtaBase=0x%08X rva=0x%08X, dllBase=0x%08X) "
+        "phase=%s lastNative=0x%08X "
         "EAX=0x%08lX ECX=0x%08lX EDX=0x%08lX EBX=0x%08lX ESP=0x%08lX EBP=0x%08lX",
         tag, ep->ExceptionRecord->ExceptionCode, modName, static_cast<unsigned int>(addr - modBase),
         static_cast<unsigned int>(addr),
         static_cast<unsigned int>(gtaBase),
         static_cast<unsigned int>(addr - gtaBase),
         static_cast<unsigned int>(dllBase),
+        fourm::client::GTAIVAdapter::GetCurrentSyncPhase(),
+        fourm::client::GTAIVAdapter::GetLastNativeHash(),
         ep->ContextRecord->Eax, ep->ContextRecord->Ecx, ep->ContextRecord->Edx,
         ep->ContextRecord->Ebx, ep->ContextRecord->Esp, ep->ContextRecord->Ebp);
     ClientLog(buf);
+}
+
+static void WriteCrashMinidumpOnce(const char* tag, PEXCEPTION_POINTERS ep) {
+    static std::atomic<bool> s_dumpWritten{false};
+    if (s_dumpWritten.exchange(true)) return;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char dmpName[96];
+    std::snprintf(dmpName, sizeof(dmpName),
+                  "fourm_crash_%04u%02u%02u_%02u%02u%02u.dmp",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    HMODULE hDbg = LoadLibraryA("dbghelp.dll");
+    bool dumped = false;
+    if (hDbg) {
+        struct MiniDumpExcInfo {
+            DWORD ThreadId;
+            PEXCEPTION_POINTERS ExceptionPointers;
+            BOOL ClientPointers;
+        };
+        using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+        auto fnDump = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
+        if (fnDump) {
+            HANDLE hFile = CreateFileA(dmpName, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                MiniDumpExcInfo mei{GetCurrentThreadId(), ep, FALSE};
+                // MiniDumpNormal(0) | MiniDumpWithIndirectlyReferencedMemory(0x40) | MiniDumpScanMemory(0x10)
+                dumped = fnDump(GetCurrentProcess(), GetCurrentProcessId(), hFile, 0x50, &mei, nullptr, nullptr) != FALSE;
+                CloseHandle(hFile);
+            }
+        }
+        FreeLibrary(hDbg);
+    }
+
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    HMODULE hitMod = nullptr;
+    char modName[MAX_PATH] = "unknown";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(addr), &hitMod) && hitMod) {
+        GetModuleFileNameA(hitMod, modName, MAX_PATH);
+    }
+    std::ofstream txt("FourM_Crash.txt", std::ios::app);
+    if (txt.is_open()) {
+        txt << "=== FOURM CRASH (" << tag << ") "
+            << st.wYear << "-" << st.wMonth << "-" << st.wDay << " "
+            << st.wHour << ":" << st.wMinute << ":" << st.wSecond << " ===\n"
+            << "Exception: 0x" << std::hex << ep->ExceptionRecord->ExceptionCode << std::dec << "\n"
+            << "Module: " << modName << " (EIP=0x" << std::hex << addr << std::dec << ")\n"
+            << "SyncPhase: " << fourm::client::GTAIVAdapter::GetCurrentSyncPhase() << "\n"
+            << "LastNative: 0x" << std::hex << fourm::client::GTAIVAdapter::GetLastNativeHash() << std::dec << "\n"
+            << "Minidump: " << (dumped ? dmpName : "failed") << "\n\n";
+    }
+    ClientLog(std::string("[CrashDump] ") + (dumped ? dmpName : "minidump-failed") +
+              " phase=" + fourm::client::GTAIVAdapter::GetCurrentSyncPhase());
 }
 
 LONG CALLBACK FourMCrashVeh(PEXCEPTION_POINTERS ep) {
@@ -74,15 +133,18 @@ LONG CALLBACK FourMCrashVeh(PEXCEPTION_POINTERS ep) {
     }
 
     static std::atomic<int> s_logged{0};
-    if (s_logged.fetch_add(1) >= 16) {
-        return EXCEPTION_CONTINUE_SEARCH;
+    if (s_logged.fetch_add(1) < 16) {
+        LogExceptionRecord("CRASH", ep);
     }
-    LogExceptionRecord("CRASH", ep);
+    if (!fourm::client::GTAIVAdapter::IsInsideSehGuard() && code != EXCEPTION_STACK_OVERFLOW) {
+        WriteCrashMinidumpOnce("VEH", ep);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 LONG WINAPI FourMUnhandledFilter(PEXCEPTION_POINTERS ep) {
     LogExceptionRecord("FATAL", ep);
+    WriteCrashMinidumpOnce("UNHANDLED", ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

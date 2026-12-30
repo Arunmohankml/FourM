@@ -274,6 +274,7 @@ void Server::Tick() {
                 w.WritePlayerState(srcPlayer.state);
                 for (auto& [dstId, dstPlayer] : players_) {
                     if (dstId != srcId && !dstPlayer.replication &&
+                        dstPlayer.routingBucket == srcPlayer.routingBucket &&
                         (due & ((dstPlayer.state.position-st.position).LengthSq()>150.f*150.f ? 2 : 1))) {
                         QueueState(dstPlayer, PacketType::PlayerState, w.Data());
                     }
@@ -290,8 +291,11 @@ void Server::Tick() {
                 if (!due) continue;
                 ByteWriter w;
                 w.WriteVehicleState(veh);
+                const NetEntity* vEnt = repWorld_.Find(ReplicationWorld::VehicleNetId(vid));
+                uint32_t vBucket = vEnt ? vEnt->routingBucket : 0;
                 for (auto& [dstId, dstPlayer] : players_) {
                     if (dstPlayer.id != veh.ownerPlayerId && !dstPlayer.replication &&
+                        dstPlayer.routingBucket == vBucket &&
                         (due & ((dstPlayer.state.position-veh.position).LengthSq()>220.f*220.f ? 2 : 1))) {
                         QueueState(dstPlayer, PacketType::VehicleState, w.Data());
                     }
@@ -525,6 +529,18 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                     ByteWriter vw;
                     vw.WriteVehicleState(vs);
                     SendReliableTo(it->second, PacketType::VehicleCreate, vw.Data());
+                }
+
+                // Send initial replicated State Bags snapshot
+                for (const auto& [bagName, kvMap] : stateBags_) {
+                    for (const auto& [key, valJson] : kvMap) {
+                        ByteWriter sb;
+                        sb.WriteString(bagName, 64);
+                        sb.WriteString(key, 64);
+                        sb.WriteString(valJson, 2048);
+                        sb.WriteU8(1);
+                        SendReliableTo(it->second, PacketType::StateBagUpdate, sb.Data());
+                    }
                 }
 
             }
@@ -1106,6 +1122,34 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         repWorld_.RequestFullBaseline(senderId, netId);
         return;
     }
+
+    if (type == PacketType::StateBagUpdate) {
+        ByteReader r(payload, payloadLen);
+        std::string bagName = r.ReadString(64);
+        std::string key = r.ReadString(64);
+        std::string valJson = r.ReadString(2048);
+        if (!r.Ok() || bagName.empty() || key.empty()) return;
+
+        bool allowed = false;
+        if (bagName == ("player:" + std::to_string(senderId))) {
+            allowed = true;
+        } else if (bagName.rfind("entity:", 0) == 0) {
+            try {
+                uint32_t nid = static_cast<uint32_t>(std::stoul(bagName.substr(7)));
+                std::lock_guard<std::mutex> lock(mutex_);
+                const NetEntity* ent = repWorld_.Find(nid);
+                if (!ent && nid < 0x10000000u) ent = repWorld_.Find(ReplicationWorld::VehicleNetId(nid));
+                if (ent && ent->ownerPlayerId == senderId) allowed = true;
+            } catch (...) {}
+        }
+        if (!allowed) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++repWorld_.MutableMetrics().rejectedStaleUpdates;
+            return;
+        }
+        SetStateBag(bagName, key, valJson, true, senderId);
+        return;
+    }
 }
 
 void Server::SendReliableTo(ConnectedPlayer& p, PacketType type, const std::vector<uint8_t>& payload) {
@@ -1202,6 +1246,7 @@ void Server::DisconnectPlayer(uint16_t playerId, const std::string& reason) {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        stateBags_.erase("player:" + std::to_string(playerId));
         auto it = players_.find(playerId);
         if (it == players_.end()) return;
 
@@ -1546,6 +1591,147 @@ void Server::HandleConsoleCommand(const std::string& line) {
         if (!resources_.ExecuteCommand(INVALID_PLAYER_ID, cmd, args)) {
             Logger::Log(LogLevel::Warn, "Console", "Unknown command '" + cmd + "'. Type 'help'.");
         }
+    }
+}
+
+void Server::SetPlayerRoutingBucket(uint16_t playerId, uint32_t bucket) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = players_.find(playerId);
+        if (it == players_.end()) return;
+        it->second.routingBucket = bucket;
+        repWorld_.SetEntityRoutingBucket(ReplicationWorld::PlayerNetId(playerId), bucket);
+        ByteWriter bw;
+        bw.WriteU32(bucket);
+        SendReliableTo(it->second, PacketType::RoutingBucket, bw.Data());
+    }
+    Logger::Log(LogLevel::Info, "Bucket", "Player ID=" + std::to_string(playerId) + " routingBucket=" + std::to_string(bucket));
+}
+
+uint32_t Server::GetPlayerRoutingBucket(uint16_t playerId) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
+    auto it = players_.find(playerId);
+    return (it != players_.end()) ? it->second.routingBucket : 0;
+}
+
+void Server::SetEntityRoutingBucket(uint32_t netOrEntityId, uint32_t bucket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint32_t resolved = netOrEntityId;
+    if (!repWorld_.Find(resolved)) {
+        if (repWorld_.Find(ReplicationWorld::VehicleNetId(netOrEntityId))) {
+            resolved = ReplicationWorld::VehicleNetId(netOrEntityId);
+        } else if (repWorld_.Find(ReplicationWorld::PedNetId(netOrEntityId))) {
+            resolved = ReplicationWorld::PedNetId(netOrEntityId);
+        } else if (repWorld_.Find(ReplicationWorld::ObjectNetId(netOrEntityId))) {
+            resolved = ReplicationWorld::ObjectNetId(netOrEntityId);
+        } else if (repWorld_.Find(ReplicationWorld::PlayerNetId(static_cast<uint16_t>(netOrEntityId)))) {
+            resolved = ReplicationWorld::PlayerNetId(static_cast<uint16_t>(netOrEntityId));
+        }
+    }
+    repWorld_.SetEntityRoutingBucket(resolved, bucket);
+}
+
+uint32_t Server::GetEntityRoutingBucket(uint32_t netOrEntityId) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
+    if (repWorld_.Find(netOrEntityId)) return repWorld_.GetEntityRoutingBucket(netOrEntityId);
+    if (repWorld_.Find(ReplicationWorld::VehicleNetId(netOrEntityId))) {
+        return repWorld_.GetEntityRoutingBucket(ReplicationWorld::VehicleNetId(netOrEntityId));
+    }
+    if (repWorld_.Find(ReplicationWorld::PedNetId(netOrEntityId))) {
+        return repWorld_.GetEntityRoutingBucket(ReplicationWorld::PedNetId(netOrEntityId));
+    }
+    return 0;
+}
+
+void Server::SetStateBag(const std::string& bagName, const std::string& key, const std::string& valJson,
+                         bool replicated, uint16_t /*sourcePlayer*/) {
+    if (bagName.empty() || key.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (valJson.empty() || valJson == "null") {
+            auto bit = stateBags_.find(bagName);
+            if (bit != stateBags_.end()) {
+                bit->second.erase(key);
+                if (bit->second.empty()) stateBags_.erase(bit);
+            }
+        } else {
+            stateBags_[bagName][key] = valJson;
+        }
+        if (replicated) {
+            ByteWriter sb;
+            sb.WriteString(bagName, 64);
+            sb.WriteString(key, 64);
+            sb.WriteString(valJson.empty() ? "null" : valJson, 2048);
+            sb.WriteU8(1);
+            for (auto& [pid, p] : players_) {
+                SendReliableTo(p, PacketType::StateBagUpdate, sb.Data());
+            }
+        }
+    }
+    resources_.DispatchStateBagChange(bagName, key, valJson.empty() ? "null" : valJson, replicated);
+}
+
+std::string Server::GetStateBag(const std::string& bagName, const std::string& key) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
+    auto bit = stateBags_.find(bagName);
+    if (bit == stateBags_.end()) return {};
+    auto kit = bit->second.find(key);
+    return (kit != bit->second.end()) ? kit->second : std::string{};
+}
+
+bool Server::IsPlayerReplication(uint16_t playerId) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
+    auto it = players_.find(playerId);
+    return (it != players_.end()) && it->second.replication;
+}
+
+void Server::SyncWorldPedState(uint32_t pedId, uint16_t ownerId, uint32_t modelHash, const Vec3& pos, float heading,
+                               const Vec3& vel, float speed, uint16_t moveFlags, uint32_t aiTaskId, bool ragdoll, float health, bool dead) {
+    uint64_t nowMs = UdpSocket::NowMs();
+    PedStateSnapshot ps{};
+    ps.entityId = pedId;
+    ps.modelHash = modelHash;
+    ps.ownerPlayerId = ownerId ? ownerId : INVALID_PLAYER_ID;
+    ps.timestampMs = static_cast<uint32_t>(nowMs & 0xFFFFFFFFu);
+    ps.position = pos;
+    ps.heading = heading;
+    ps.velocity = vel;
+    ps.speed = speed;
+    ps.moveFlags = moveFlags;
+    ps.aiTaskId = aiTaskId;
+    ps.ragdoll = ragdoll;
+    ps.health = health;
+    ps.dead = dead;
+    std::lock_guard<std::mutex> lock(mutex_);
+    repWorld_.UpsertPed(pedId, ps, nowMs);
+}
+
+void Server::SyncWorldTrafficState(uint32_t worldId, uint16_t ownerId, uint32_t modelHash, const Vec3& pos, float heading,
+                                   float pitch, float roll, const Vec3& vel, float health, uint16_t flags, uint16_t epoch) {
+    uint64_t nowMs = UdpSocket::NowMs();
+    uint32_t mappedId = 0x08000000u | (worldId & 0x07FFFFFFu);
+    VehicleStateSnapshot vs{};
+    vs.entityId = mappedId;
+    vs.modelHash = modelHash;
+    vs.ownerPlayerId = ownerId ? ownerId : INVALID_PLAYER_ID;
+    vs.timestampMs = static_cast<uint32_t>(nowMs & 0xFFFFFFFFu);
+    vs.position = pos;
+    vs.rotation = {pitch, roll, heading};
+    vs.velocity = vel;
+    vs.health = health;
+    vs.engineHealth = health;
+    vs.flags = flags;
+    vs.extrasMask = epoch;
+    std::lock_guard<std::mutex> lock(mutex_);
+    repWorld_.UpsertVehicle(mappedId, vs, nowMs);
+}
+
+void Server::RemoveWorldEntity(const std::string& kind, uint32_t worldId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (kind == "traffic") {
+        repWorld_.RemoveEntity(ReplicationWorld::VehicleNetId(0x08000000u | (worldId & 0x07FFFFFFu)));
+    } else if (kind == "ped") {
+        repWorld_.RemoveEntity(ReplicationWorld::PedNetId(worldId));
     }
 }
 

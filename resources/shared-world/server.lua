@@ -19,6 +19,7 @@ end
 function FourMWorld.remove(id)
     local e=entities[id]
     if not e then return end
+    if RemoveWorldEntity then RemoveWorldEntity(e.kind, id) end
     for p in pairs(e.seen) do TriggerClientEvent('world:out',p,id) end
     entities[id],count=nil,count-1
 end
@@ -63,6 +64,11 @@ AddEventHandler('world:pose',function(id,epoch,x,y,z,h,speed,ragdoll,vx,vy,vz,pi
         e.hasExtra=hasExtra or e.hasExtra
         e.vx,e.vy,e.vz,e.pitch,e.roll,e.hp,e.flags=vx,vy,vz,pitch,roll,hp,flags
         e.revision=e.revision+1
+        if e.kind=='ped' and SyncWorldPedState then
+            SyncWorldPedState(id, e.owner, e.model, x, y, z, h, vx, vy, vz, speed, flags, e.epoch, ragdoll, hp)
+        elseif e.kind=='traffic' and SyncWorldTrafficState then
+            SyncWorldTrafficState(id, e.owner, e.model, x, y, z, h, pitch, roll, vx, vy, vz, hp, flags, e.epoch)
+        end
     end
 end)
 -- Bound ambient traffic to two pedestrians and one car per populated area.
@@ -170,11 +176,13 @@ local function stream()
             if e.seen[p]~=e.revision then
                 if p~=e.owner or e.sentEpoch~=e.epoch or not e.seen[p] then
                     if ready[p]==2 and e.seen[p] and e.sentEpoch==e.epoch then
-                        if e.hasExtra then
-                            TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false,
-                                e.vx or 0,e.vy or 0,e.vz or 0,e.pitch or 0,e.roll or 0,e.hp or -1,e.flags or 0)
-                        else
-                            TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false)
+                        if not (IsPlayerReplication and IsPlayerReplication(p)) then
+                            if e.hasExtra then
+                                TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false,
+                                    e.vx or 0,e.vy or 0,e.vz or 0,e.pitch or 0,e.roll or 0,e.hp or -1,e.flags or 0)
+                            else
+                                TriggerClientEvent('world:motion',p,id,e.epoch,e.x,e.y,e.z,e.h,e.speed,e.ragdoll or false)
+                            end
                         end
                     else
                         if e.hasExtra then

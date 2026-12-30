@@ -142,6 +142,7 @@ struct NetEntity {
     uint16_t ownerPlayerId = INVALID_PLAYER_ID;
     uint32_t authorityEpoch = 1;
     uint32_t stateVersion = 1;
+    uint32_t routingBucket = 0;
     uint64_t createdAtMs = 0;
     uint64_t lastSyncMs = 0;
     uint64_t lastOwnerPacketMs = 0;
@@ -241,8 +242,10 @@ public:
     bool ApplyPedUpdate(uint16_t senderId, uint32_t authorityEpoch, const PedStateSnapshot& st, uint64_t nowMs, uint16_t& outDirtyMask);
     bool ApplyObjectUpdate(uint16_t senderId, uint32_t authorityEpoch, const ObjectStateSnapshot& st, uint64_t nowMs, uint16_t& outDirtyMask);
 
-    // Authority & migration
+    // Authority & migration & routing buckets
     bool TransferAuthority(uint32_t netId, uint16_t newOwnerId, uint64_t nowMs);
+    bool SetEntityRoutingBucket(uint32_t netId, uint32_t bucket);
+    uint32_t GetEntityRoutingBucket(uint32_t netId) const;
     std::vector<uint32_t> HandlePlayerDisconnect(uint16_t playerId, uint64_t nowMs);
     std::vector<uint32_t> RebalanceAuthority(uint64_t nowMs);
 

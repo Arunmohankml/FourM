@@ -42,6 +42,10 @@ public:
     static void ApplyEarlyPatches();
     static void RegisterStreamedAssets(const std::string& cacheDir);
     static void Log(const std::string& msg);
+    static const char* GetCurrentSyncPhase();
+    static uint32_t GetLastNativeHash();
+    static bool IsInsideSehGuard();
+    static void RecordNativeTrace(uint32_t hash);
 
     GameVersion GetGameVersion() const override { return version_; }
     std::string GetGameVersionString() const override;
@@ -128,6 +132,29 @@ public:
     uint32_t GetRemotePedHandle(uint16_t serverId) const;
     std::string GetRemotePlayerName(uint16_t serverId) const;
     std::atomic<bool> hasHtmlChat{false};
+    struct OverlayNetTelemetry {
+        uint32_t rttMs = 0;
+        uint32_t retries = 0;
+        uint32_t gaps = 0;
+        uint32_t txBytesPerSec = 0;
+        uint32_t rxBytesPerSec = 0;
+        uint32_t clones = 0;
+        uint32_t remotePlayers = 0;
+        uint32_t remoteVehicles = 0;
+    };
+    void SetNetworkTelemetry(const OverlayNetTelemetry& stats);
+    void SetResmonLines(const std::vector<std::string>& lines);
+    void ToggleNetgraph();
+
+    // 3D Offscreen DUI surfaces
+    using DuiFrameFetcherFn = std::function<bool(uint32_t, uint64_t&, int&, int&, std::vector<uint32_t>&)>;
+    void SetDuiFrameFetcher(DuiFrameFetcherFn fn);
+    void SubmitDui3D(uint32_t duiId, const Vec3& pos, float wMeters, float hMeters, const Vec3& rotDeg, float alpha = 1.0f);
+    void AttachDuiToVehicle(uint32_t duiId, uint32_t carHandle, const Vec3& offset, float wMeters, float hMeters, const Vec3& rotDeg, float alpha = 1.0f);
+    void DetachDui(uint32_t duiId);
+    void RemoveDuiVisual(uint32_t duiId);
+    void ClearDuiVisuals();
+
     bool IsInputCaptured() const { return chatOpen_ || consoleOpen_; }
     bool IsNativeMenuOpen() const;
     std::pair<int,int> ScriptMenuFrame(const std::string& title, const std::vector<std::string>& items, int page, int pages);
@@ -359,6 +386,7 @@ private:
     PlayerStateSnapshot cachedLocalState_{};
     bool hasCachedLocalState_ = false;
     uint64_t lastLocalSampleMs_ = 0;
+    uint64_t nextAmbientClipScanMs_ = 0;
     uint64_t lastLocalVehSampleMs_ = 0;
     Vec3 prevLocalVehRot_{};
     bool hasPrevLocalVehRot_ = false;
@@ -410,6 +438,37 @@ private:
     uint64_t nextExplosionScanMs_ = 0;
     uint64_t lastExplosionEmitMs_ = 0;
     Vec3 lastExplosionPos_{};
+    OverlayNetTelemetry netTelemetry_{};
+    std::vector<std::string> resmonLines_;
+
+    struct Dui3DDraw {
+        uint32_t duiId = 0;
+        Vec3 pos{};
+        float w = 1.0f;
+        float h = 1.0f;
+        Vec3 rotDeg{};
+        float alpha = 1.0f;
+        uint64_t untilMs = 0;
+    };
+    struct DuiVehAttach {
+        uint32_t duiId = 0;
+        uint32_t carHandle = 0;
+        Vec3 offset{};
+        float w = 1.0f;
+        float h = 1.0f;
+        Vec3 rotDeg{};
+        float alpha = 1.0f;
+    };
+    struct CamSnapshot {
+        Vec3 pos{};
+        Vec3 rotDeg{};
+        float fovDeg = 55.0f;
+        bool valid = false;
+    };
+    DuiFrameFetcherFn duiFetcher_;
+    std::unordered_map<uint32_t, Dui3DDraw> duiDraws_;
+    std::unordered_map<uint32_t, DuiVehAttach> duiVehAttachments_;
+    CamSnapshot duiCam_{};
 };
 
 } // namespace fourm::client

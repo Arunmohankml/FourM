@@ -231,7 +231,7 @@ void WritePlayerDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
         w.WriteU8(st.extraFlags);
     }
     if (dirtyMask & PSG_MOVEMENT) {
-        w.WriteVec3(st.velocity);
+        w.WriteVec3Fixed16(st.velocity, 0.005f);
     }
     if (dirtyMask & PSG_COMBAT) {
         w.WriteVec3(st.aimTarget);
@@ -292,7 +292,7 @@ bool ReadPlayerDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
         inOut.extraFlags = r.ReadU8();
     }
     if (dirtyMask & PSG_MOVEMENT) {
-        inOut.velocity = r.ReadVec3();
+        inOut.velocity = r.ReadVec3Fixed16(0.005f);
     }
     if (dirtyMask & PSG_COMBAT) {
         inOut.aimTarget = r.ReadVec3();
@@ -347,19 +347,22 @@ void WriteVehicleDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uin
 
     if (dirtyMask & VSG_TRANSFORM) {
         w.WriteVec3(st.position);
-        w.WriteVec3(st.rotation);
-        w.WriteQuat(st.quaternion);
+        w.WriteVec3Fixed16(st.rotation, 0.02f);
+        w.WriteQuatCompressed(st.quaternion);
     }
     if (dirtyMask & VSG_LIN_VEL) {
-        w.WriteVec3(st.velocity);
+        w.WriteVec3Fixed16(st.velocity, 0.005f);
     }
     if (dirtyMask & VSG_ANG_VEL) {
-        w.WriteVec3(st.angularVelocity);
+        w.WriteVec3Fixed16(st.angularVelocity, 0.002f);
     }
     if (dirtyMask & VSG_CONTROLS) {
-        w.WriteF32(st.steeringAngle);
-        w.WriteF32(st.throttle);
-        w.WriteF32(st.brake);
+        int16_t qSteer = static_cast<int16_t>(std::lround(std::clamp(st.steeringAngle / 0.0001f, -32767.0f, 32767.0f)));
+        int8_t qThrottle = static_cast<int8_t>(std::lround(std::clamp(st.throttle * 100.0f, -100.0f, 100.0f)));
+        uint8_t qBrake = static_cast<uint8_t>(std::lround(std::clamp(st.brake * 200.0f, 0.0f, 200.0f)));
+        w.WriteI16(qSteer);
+        w.WriteI8(qThrottle);
+        w.WriteU8(qBrake);
     }
     if (dirtyMask & (VSG_ENGINE | VSG_HEALTH | VSG_OWNERSHIP)) {
         w.WriteU16(st.flags);
@@ -418,19 +421,19 @@ bool ReadVehicleDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, ui
 
     if (dirtyMask & VSG_TRANSFORM) {
         inOut.position = r.ReadVec3();
-        inOut.rotation = r.ReadVec3();
-        inOut.quaternion = r.ReadQuat();
+        inOut.rotation = r.ReadVec3Fixed16(0.02f);
+        inOut.quaternion = r.ReadQuatCompressed();
     }
     if (dirtyMask & VSG_LIN_VEL) {
-        inOut.velocity = r.ReadVec3();
+        inOut.velocity = r.ReadVec3Fixed16(0.005f);
     }
     if (dirtyMask & VSG_ANG_VEL) {
-        inOut.angularVelocity = r.ReadVec3();
+        inOut.angularVelocity = r.ReadVec3Fixed16(0.002f);
     }
     if (dirtyMask & VSG_CONTROLS) {
-        inOut.steeringAngle = r.ReadF32();
-        inOut.throttle = r.ReadF32();
-        inOut.brake = r.ReadF32();
+        inOut.steeringAngle = static_cast<float>(r.ReadI16()) * 0.0001f;
+        inOut.throttle = static_cast<float>(r.ReadI8()) * 0.01f;
+        inOut.brake = static_cast<float>(r.ReadU8()) * 0.005f;
     }
     if (dirtyMask & (VSG_ENGINE | VSG_HEALTH | VSG_OWNERSHIP)) {
         inOut.flags = r.ReadU16();
@@ -489,11 +492,11 @@ void WritePedDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint32_
 
     if (dirtyMask & NSG_TRANSFORM) {
         w.WriteVec3(st.position);
-        w.WriteF32(st.heading);
+        w.WriteI16(static_cast<int16_t>(std::lround(std::clamp(st.heading / 0.02f, -32767.0f, 32767.0f))));
     }
     if (dirtyMask & NSG_MOVEMENT) {
-        w.WriteVec3(st.velocity);
-        w.WriteF32(st.speed);
+        w.WriteVec3Fixed16(st.velocity, 0.005f);
+        w.WriteI16(static_cast<int16_t>(std::lround(std::clamp(st.speed / 0.005f, -32767.0f, 32767.0f))));
         w.WriteU16(st.moveFlags);
     }
     if (dirtyMask & NSG_TASK) {
@@ -533,11 +536,11 @@ bool ReadPedDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uint32
 
     if (dirtyMask & NSG_TRANSFORM) {
         inOut.position = r.ReadVec3();
-        inOut.heading = r.ReadF32();
+        inOut.heading = static_cast<float>(r.ReadI16()) * 0.02f;
     }
     if (dirtyMask & NSG_MOVEMENT) {
-        inOut.velocity = r.ReadVec3();
-        inOut.speed = r.ReadF32();
+        inOut.velocity = r.ReadVec3Fixed16(0.005f);
+        inOut.speed = static_cast<float>(r.ReadI16()) * 0.005f;
         inOut.moveFlags = r.ReadU16();
     }
     if (dirtyMask & NSG_TASK) {
@@ -750,12 +753,23 @@ NetEntity& ReplicationWorld::UpsertPlayer(uint16_t playerId, const PlayerStateSn
 NetEntity& ReplicationWorld::UpsertVehicle(uint32_t vehicleId, const VehicleStateSnapshot& st, uint64_t nowMs) {
     uint32_t nid = VehicleNetId(vehicleId);
     auto& e = entities_[nid];
-    if (e.netId == INVALID_ENTITY_ID) {
+    bool created = (e.netId == INVALID_ENTITY_ID);
+    if (created) {
         e.netId = nid;
         e.type = NetEntityType::Vehicle;
         e.ownerPlayerId = st.ownerPlayerId;
         e.createdAtMs = nowMs;
         e.stateVersion = 1;
+    } else {
+        uint16_t mask = ComputeVehicleDirtyMask(e.vehicle, st);
+        if (mask != VSG_NONE) {
+            ++e.stateVersion;
+            for (auto& [cid, baselines] : clientBaselines_) {
+                if (cid == st.ownerPlayerId && (mask & VSG_OWNERSHIP) == 0) continue;
+                auto bit = baselines.find(nid);
+                if (bit != baselines.end()) bit->second.pendingDirtyMask |= mask;
+            }
+        }
     }
     e.vehicle = st;
     e.vehicle.entityId = vehicleId;
@@ -768,12 +782,23 @@ NetEntity& ReplicationWorld::UpsertVehicle(uint32_t vehicleId, const VehicleStat
 NetEntity& ReplicationWorld::UpsertPed(uint32_t pedId, const PedStateSnapshot& st, uint64_t nowMs) {
     uint32_t nid = PedNetId(pedId);
     auto& e = entities_[nid];
-    if (e.netId == INVALID_ENTITY_ID) {
+    bool created = (e.netId == INVALID_ENTITY_ID);
+    if (created) {
         e.netId = nid;
         e.type = NetEntityType::Ped;
         e.ownerPlayerId = st.ownerPlayerId;
         e.createdAtMs = nowMs;
         e.stateVersion = 1;
+    } else {
+        uint16_t mask = ComputePedDirtyMask(e.ped, st);
+        if (mask != NSG_NONE) {
+            ++e.stateVersion;
+            for (auto& [cid, baselines] : clientBaselines_) {
+                if (cid == st.ownerPlayerId && (mask & NSG_OWNERSHIP) == 0) continue;
+                auto bit = baselines.find(nid);
+                if (bit != baselines.end()) bit->second.pendingDirtyMask |= mask;
+            }
+        }
     }
     e.ped = st;
     e.ped.entityId = pedId;
@@ -977,6 +1002,18 @@ bool ReplicationWorld::TransferAuthority(uint32_t netId, uint16_t newOwnerId, ui
     return true;
 }
 
+bool ReplicationWorld::SetEntityRoutingBucket(uint32_t netId, uint32_t bucket) {
+    auto it = entities_.find(netId);
+    if (it == entities_.end()) return false;
+    it->second.routingBucket = bucket;
+    return true;
+}
+
+uint32_t ReplicationWorld::GetEntityRoutingBucket(uint32_t netId) const {
+    auto it = entities_.find(netId);
+    return (it != entities_.end()) ? it->second.routingBucket : 0;
+}
+
 uint16_t ReplicationWorld::FindBestOwner(const NetEntity& e, uint16_t excludePlayerId) const {
     const Vec3 pos = e.Position();
     const float maxRangeSq = StreamInDist(e.type) * StreamInDist(e.type);
@@ -985,6 +1022,7 @@ uint16_t ReplicationWorld::FindBestOwner(const NetEntity& e, uint16_t excludePla
 
     for (const auto& [nid, candidate] : entities_) {
         if (candidate.type != NetEntityType::Player) continue;
+        if (candidate.routingBucket != e.routingBucket) continue;
         uint16_t pid = candidate.player.playerId;
         if (pid == excludePlayerId) continue;
         float d2 = (candidate.player.position - pos).LengthSq();
@@ -1130,7 +1168,7 @@ void ReplicationWorld::BuildClientSync(uint16_t clientId, uint64_t nowMs, SyncOu
     // 1. Check currently streamed entities for stream-out (with hysteresis radius) or removal
     for (auto it = baselines.begin(); it != baselines.end();) {
         const NetEntity* e = Find(it->first);
-        if (!e) {
+        if (!e || e->routingBucket != observer->routingBucket) {
             ByteWriter rw(8);
             rw.WriteU32(it->first);
             out.reliableRemoves.push_back(rw.Data());
@@ -1158,6 +1196,7 @@ void ReplicationWorld::BuildClientSync(uint16_t clientId, uint64_t nowMs, SyncOu
     for (uint32_t nid : queryScratch_) {
         const NetEntity* e = Find(nid);
         if (!e) continue;
+        if (e->routingBucket != observer->routingBucket) continue;
         if (e->type == NetEntityType::Player && e->player.playerId == clientId) continue;
 
         const float d2 = (e->Position() - obsPos).LengthSq();

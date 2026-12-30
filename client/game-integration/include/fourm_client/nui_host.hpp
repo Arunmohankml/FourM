@@ -3,6 +3,7 @@
 #include <functional>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct HWND__;
 using HWND = HWND__*;
@@ -37,6 +38,15 @@ public:
 
     // Called periodically to keep overlay aligned with game window
     void SyncBounds(bool nativeMenuOpen);
+
+    // 3D Offscreen DUI surfaces (CreateDui / DrawDui3D)
+    uint32_t CreateDui(const std::string& resName, const std::string& url, int width, int height);
+    void SetDuiUrl(uint32_t duiId, const std::string& url);
+    void DestroyDui(uint32_t duiId);
+    void SendDuiMessage(uint32_t duiId, const std::string& jsonPayload);
+    void ClearDuis();
+    bool HasDui(uint32_t duiId) const;
+    bool CopyDuiFrameIfNewer(uint32_t duiId, uint64_t& inOutRev, int& outW, int& outH, std::vector<uint32_t>& outArgb) const;
 
     struct Impl;
 

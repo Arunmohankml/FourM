@@ -1,3 +1,4 @@
+#include <ctime>
 #include "fourm_client/gtaiv_adapter.hpp"
 #include "fourm/udp_socket.hpp"
 #include "MinHook.h"
@@ -32,15 +33,23 @@ std::vector<std::string> g_logQueue;
 std::atomic<bool> g_logAsyncRunning{false};
 std::thread g_logThread;
 uint64_t g_logStartMs = 0;
+std::atomic<bool> g_showStats{false};
+std::atomic<bool> g_showNetgraph{false};
 
 void WriteLogLinesDirect(const std::vector<std::string>& batch, bool forceFlush) {
     if (batch.empty()) return;
     static std::ofstream s_logFile("fourm_client.log", std::ios::app);
     if (!s_logFile.is_open()) return;
+    static std::ofstream performance("fourm_perf_" + std::to_string(std::time(nullptr)) + "_" +
+        std::to_string(GetCurrentProcessId()) + ".log");
     for (const auto& line : batch) {
+        if (line.find("[Perf]") != std::string::npos || line.find("[GameSync]") != std::string::npos ||
+            line.find("[LuaPerf]") != std::string::npos || line.find("[Motion]") != std::string::npos ||
+            line.find("[Sync]") != std::string::npos || line.find("[CRASH]") != std::string::npos)
+            performance << line << '\n';
         s_logFile << line << '\n';
     }
-    if (forceFlush) s_logFile.flush();
+    if (forceFlush) { s_logFile.flush(); performance.flush(); }
 }
 
 void StartAsyncLogger() {
@@ -386,12 +395,24 @@ struct HudVertex {
 };
 constexpr DWORD HUD_FVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
+struct DuiDx9Tex {
+    IDirect3DTexture9* tex = nullptr;
+    int w = 0;
+    int h = 0;
+    uint64_t rev = 0;
+};
+std::unordered_map<uint32_t, DuiDx9Tex> g_duiTextures;
+
 void ReleaseOverlaySurface() {
     g_hudUploaded=false;
     if (g_hudTex) { g_hudTex->Release(); g_hudTex = nullptr; }
     if (g_logoTex) { g_logoTex->Release(); g_logoTex = nullptr; }
     g_logoTexW = 0;
     g_logoTexH = 0;
+    for (auto& [id, dt] : g_duiTextures) {
+        if (dt.tex) dt.tex->Release();
+    }
+    g_duiTextures.clear();
     // Deleting the memory DC first deselects its bitmap and font.
     if (g_memDc) { DeleteDC(g_memDc); g_memDc = nullptr; }
     if (g_dib) { DeleteObject(g_dib); g_dib = nullptr; g_dibBits = nullptr; }
@@ -448,12 +469,20 @@ void DrawHudTextLine(int x, int y, COLORREF color, const std::string& utf8) {
 }
 
 static std::mutex g_d3dMutex;
+static std::atomic<uint32_t> g_lastNativeHash{0};
+static thread_local int g_sehGuardDepth = 0;
 
-static void SafeRenderOverlay(GTAIVAdapter* adapter, IDirect3DDevice9* dev) {
+static void SafeRenderOverlayInner(GTAIVAdapter* adapter, IDirect3DDevice9* dev) {
     __try {
         adapter->RenderOverlay(dev);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+static void SafeRenderOverlay(GTAIVAdapter* adapter, IDirect3DDevice9* dev) {
+    ++g_sehGuardDepth;
+    SafeRenderOverlayInner(adapter, dev);
+    --g_sehGuardDepth;
 }
 
 HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* dev) {
@@ -911,7 +940,7 @@ static const char* g_syncPhase = "idle";
 constexpr uint32_t DEFAULT_MP_PED_MODEL = 0x879495E2;  // MODEL_M_Y_MULTIPLAYER (verified in CIVScriptEnums.h)
 constexpr uint32_t DEFAULT_VEHICLE_MODEL = 0x18F25AC7; // MODEL_INFERNUS (verified in CIVScriptEnums.h)
 
-static bool SafeCallNative(NativeHandlerFn fn, NativeCallContext* ctx) {
+static bool SafeCallNativeInner(NativeHandlerFn fn, NativeCallContext* ctx) {
     __try {
         fn(ctx);
         ctx->FinishVectors();
@@ -919,6 +948,13 @@ static bool SafeCallNative(NativeHandlerFn fn, NativeCallContext* ctx) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+static bool SafeCallNative(NativeHandlerFn fn, NativeCallContext* ctx) {
+    ++g_sehGuardDepth;
+    const bool ok = SafeCallNativeInner(fn, ctx);
+    --g_sehGuardDepth;
+    return ok;
 }
 
 template <typename... Args>
@@ -1280,6 +1316,7 @@ uintptr_t GTAIVAdapter::FindPattern(const uint8_t* pattern, const char* mask) co
 }
 
 NativeHandlerFn GTAIVAdapter::ResolveNative(uint32_t hash) {
+    g_lastNativeHash.store(hash, std::memory_order_relaxed);
     if (!findNativeAddr_) return nullptr;
     static thread_local std::unordered_map<uint32_t, NativeHandlerFn> tl_cache;
     if (auto tlIt = tl_cache.find(hash); tlIt != tl_cache.end()) {
@@ -2007,6 +2044,66 @@ void GTAIVAdapter::ApplyEarlyPatches() {
     if (*reinterpret_cast<uint8_t*>(base + 0x8A76E0) == 0x55) InstallRelJmp(base + 0x8A76E0, base + 0x8A79C9);
     if (*reinterpret_cast<uint8_t*>(base + 0x046970) == 0x56) InstallRelJmp(base + 0x046970, base + 0x046AFF);
     if (*reinterpret_cast<uint8_t*>(base + 0x1A8CB0) == 0x81) InstallRelJmp(base + 0x1A8CB0, base + 0x1A9361);
+
+    // Runtime nomemrestrict / VRAM cap bypass for large custom .wft/.wtd vehicle packs (1.0.7.0)
+    auto* memRestrictArg = reinterpret_cast<uint32_t*>(base + 0xC8BD94);
+    if (VirtualProtect(memRestrictArg, 4, PAGE_READWRITE, &oldProt)) {
+        *memRestrictArg = 1;
+        VirtualProtect(memRestrictArg, 4, oldProt, &oldProt);
+    }
+    auto* memRestrictFlag = reinterpret_cast<uint32_t*>(base + 0xCC4364);
+    if (VirtualProtect(memRestrictFlag, 4, PAGE_READWRITE, &oldProt)) {
+        *memRestrictFlag = 1;
+        VirtualProtect(memRestrictFlag, 4, oldProt, &oldProt);
+    }
+
+    // Streaming & entity CPool expansion (verified offsets in GTAIV.exe 1.0.7.0)
+    int poolExpanded = 0;
+    auto* pVehStructLimit = reinterpret_cast<uint8_t*>(base + 0x7EA870);
+    if (pVehStructLimit[0] == 0x6A && pVehStructLimit[1] == 0x32 &&
+        VirtualProtect(pVehStructLimit + 1, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        pVehStructLimit[1] = 0x78; // 50 -> 120 VehicleStruct slots
+        VirtualProtect(pVehStructLimit + 1, 1, oldProt, &oldProt);
+        ++poolExpanded;
+    }
+    auto patchPoolImm32 = [&](uintptr_t rva, uint32_t expected, uint32_t expanded) {
+        auto* p = reinterpret_cast<uint8_t*>(base + rva);
+        if (p[0] != 0x68) return;
+        uint32_t cur = 0;
+        std::memcpy(&cur, p + 1, 4);
+        if (cur != expected) return;
+        DWORD prot = 0;
+        if (VirtualProtect(p + 1, 4, PAGE_EXECUTE_READWRITE, &prot)) {
+            std::memcpy(p + 1, &expanded, 4);
+            VirtualProtect(p + 1, 4, prot, &prot);
+            ++poolExpanded;
+        }
+    };
+    patchPoolImm32(0x5D43B8, 140,   280);    // Vehicles: 140 -> 280
+    patchPoolImm32(0x4E3968, 1300,  2600);   // Object: 1300 -> 2600
+    patchPoolImm32(0x628C68, 1200,  2400);   // Task: 1200 -> 2400
+    patchPoolImm32(0x7534B5, 80000, 120000); // PtrNode Single: 80000 -> 120000
+    patchPoolImm32(0x7534F5, 16000, 28000);  // PtrNode Double: 16000 -> 28000
+    patchPoolImm32(0x8796D5, 16000, 28000);  // EntryInfoNodes: 16000 -> 28000
+    patchPoolImm32(0x872F95, 4760,  8192);   // phInstGta: 4760 -> 8192
+    patchPoolImm32(0x872FD8, 1004,  2048);   // fragInstGta: 1004 -> 2048
+    AdapterLog("[Adapter] Expanded GTAIV 1.0.7.0 streaming & entity pools (" + std::to_string(poolExpanded) + "/9)");
+}
+
+const char* GTAIVAdapter::GetCurrentSyncPhase() {
+    return g_syncPhase ? g_syncPhase : "unknown";
+}
+
+uint32_t GTAIVAdapter::GetLastNativeHash() {
+    return g_lastNativeHash.load(std::memory_order_relaxed);
+}
+
+bool GTAIVAdapter::IsInsideSehGuard() {
+    return g_sehGuardDepth > 0;
+}
+
+void GTAIVAdapter::RecordNativeTrace(uint32_t hash) {
+    g_lastNativeHash.store(hash, std::memory_order_relaxed);
 }
 
 bool GTAIVAdapter::InstallHooks() {
@@ -2716,9 +2813,6 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                         snap.extraFlags |= PEF_INVISIBLE;
                     }
                 }
-                if (localInCarNow && (snap.moveFlags & (PMF_AIMING | PMF_FIRING))) {
-                    snap.extraFlags |= PEF_DRIVEBY;
-                }
                 if (nowMs >= nextExplosionScanMs_) {
                     nextExplosionScanMs_ = nowMs + 120;
                     if (auto fnExpSphere = ResolveNative(HASH_IS_EXPLOSION_IN_SPHERE)) {
@@ -2849,8 +2943,14 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                         scriptAnim_.clear();
                     }
                 }
-                if (!snap.animNameHash)
+                if (!snap.animNameHash && cachedLocalState_.animNameHash) {
+                    if (auto previous = FindClip(cachedLocalState_); previous && !IsStrike(cachedLocalState_))
+                        captureClip(*previous);
+                }
+                if (!snap.animNameHash && nowMs >= nextAmbientClipScanMs_) {
+                    nextAmbientClipScanMs_ = nowMs + 40;
                     for (const auto& c : clips) if (captureClip(c)) break;
+                }
                 uint16_t gait = Gait(std::hypot(snap.velocity.x, snap.velocity.y), cachedLocalState_.moveFlags);
                 if (capFgInput && !localInCarNow && std::hypot(snap.velocity.x, snap.velocity.y) > 1.05f &&
                     (((GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0))) {
@@ -2865,6 +2965,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     snap.moveFlags |= PMF_AIMING;
                 }
                 if (snap.moveFlags & (PMF_FIRING | PMF_AIMING)) {
+                    if (localInCarNow) snap.extraFlags |= PEF_DRIVEBY;
                     uint32_t cam = 0;
                     InvokeNativeVoid(ResolveNative(0x0B2A2801), &cam);
                     float cx = 0, cy = 0, cz = 0;
@@ -4479,24 +4580,43 @@ static void LogSyncException(DWORD exCode, void* exAddr) {
     }
 }
 
-static void SafeSyncCall(GTAIVAdapter* self) {
-    DWORD exCode = 0;
-    void* exAddr = nullptr;
+static void SafeSyncCallInner(GTAIVAdapter* self, DWORD& exCode, void*& exAddr) {
     __try {
         self->SyncRemoteEntitiesOnGameThread();
     } __except (exCode = GetExceptionCode(),
                 exAddr = GetExceptionInformation()->ExceptionRecord->ExceptionAddress,
                 EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void SafeSyncCall(GTAIVAdapter* self) {
+    DWORD exCode = 0;
+    void* exAddr = nullptr;
+    ++g_sehGuardDepth;
+    SafeSyncCallInner(self, exCode, exAddr);
+    --g_sehGuardDepth;
+    if (exCode != 0) {
         LogSyncException(exCode, exAddr);
     }
 }
 
-static void SafeGameCbCall(const std::function<void()>& cb) {
+static void SafeGameCbCallInner(const std::function<void()>& cb, DWORD& exCode, void*& exAddr) {
     __try {
         cb();
-    } __except (LogSyncException(GetExceptionCode(),
-                GetExceptionInformation()->ExceptionRecord->ExceptionAddress),
+    } __except (exCode = GetExceptionCode(),
+                exAddr = GetExceptionInformation()->ExceptionRecord->ExceptionAddress,
                 EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void SafeGameCbCall(const std::function<void()>& cb) {
+    DWORD exCode = 0;
+    void* exAddr = nullptr;
+    ++g_sehGuardDepth;
+    SafeGameCbCallInner(cb, exCode, exAddr);
+    --g_sehGuardDepth;
+    if (exCode != 0) {
+        LogSyncException(exCode, exAddr);
     }
 }
 
@@ -4550,7 +4670,72 @@ void GTAIVAdapter::OnGameTick() {
         std::lock_guard<std::mutex> ulk(uiMutex_);
         gameCb = onGameTick_;
     }
-    if (gameCb) SafeGameCbCall(gameCb);
+    if (gameCb) {
+        auto start = std::chrono::steady_clock::now();
+        SafeGameCbCall(gameCb);
+        double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        static uint64_t lastHitch = 0;
+        if (ms >= 16.7 && UdpSocket::NowMs()-lastHitch >= 500) {
+            lastHitch = UdpSocket::NowMs();
+            AdapterLog("[Perf] game-thread resource callback took " + std::to_string(ms) + " ms");
+        }
+    }
+    {
+        bool needCam = false;
+        std::vector<DuiVehAttach> attachesCopy;
+        uint64_t nowMsDui = UdpSocket::NowMs();
+        {
+            std::lock_guard<std::mutex> lock(uiMutex_);
+            for (auto it = duiDraws_.begin(); it != duiDraws_.end();) {
+                if (nowMsDui > it->second.untilMs) it = duiDraws_.erase(it);
+                else ++it;
+            }
+            needCam = !duiDraws_.empty() || !duiVehAttachments_.empty();
+            for (const auto& [did, att] : duiVehAttachments_) attachesCopy.push_back(att);
+        }
+        for (const auto& att : attachesCopy) {
+            auto fnExists = ResolveNative(HASH_DOES_VEHICLE_EXIST);
+            auto fnCoords = ResolveNative(HASH_GET_CAR_COORDINATES);
+            auto fnHdg = ResolveNative(HASH_GET_CAR_HEADING);
+            if (!fnExists || !fnCoords || !InvokeNativeRet<int>(fnExists, 0, att.carHandle)) continue;
+            float vx = 0, vy = 0, vz = 0, vh = 0, vp = 0, vr = 0;
+            InvokeNativeVoid(fnCoords, att.carHandle, &vx, &vy, &vz);
+            if (fnHdg) InvokeNativeVoid(fnHdg, att.carHandle, &vh);
+            if (auto fnP = ResolveNative(HASH_GET_CAR_PITCH)) InvokeNativeVoid(fnP, att.carHandle, &vp);
+            if (auto fnR = ResolveNative(HASH_GET_CAR_ROLL)) InvokeNativeVoid(fnR, att.carHandle, &vr);
+            constexpr float kD2R = 0.01745329252f;
+            float yRad = vh * kD2R;
+            float cy = std::cos(yRad), sy = std::sin(yRad);
+            // Local vehicle axes: +Y forward, +X right, +Z up
+            Vec3 worldPos{
+                vx + att.offset.x * cy - att.offset.y * sy,
+                vy + att.offset.x * sy + att.offset.y * cy,
+                vz + att.offset.z
+            };
+            Vec3 worldRot{vp + att.rotDeg.x, vr + att.rotDeg.y, vh + att.rotDeg.z};
+            SubmitDui3D(att.duiId, worldPos, att.w, att.h, worldRot, att.alpha);
+            needCam = true;
+        }
+        if (needCam) {
+            uint32_t cam = 0;
+            if (auto fnCam = ResolveNative(0x0B2A2801)) InvokeNativeVoid(fnCam, &cam);
+            if (cam) {
+                CamSnapshot cs{};
+                if (auto fnPos = ResolveNative(0x60C22E93)) {
+                    InvokeNativeVoid(fnPos, cam, &cs.pos.x, &cs.pos.y, &cs.pos.z);
+                }
+                if (auto fnRot = ResolveNative(0x51A06698)) {
+                    InvokeNativeVoid(fnRot, cam, &cs.rotDeg.x, &cs.rotDeg.y, &cs.rotDeg.z);
+                }
+                if (auto fnFov = ResolveNative(0x7BF4652D)) {
+                    InvokeNativeVoid(fnFov, cam, &cs.fovDeg);
+                }
+                cs.valid = std::isfinite(cs.pos.x) && std::isfinite(cs.rotDeg.z) && cs.fovDeg > 5.0f && cs.fovDeg < 160.0f;
+                std::lock_guard<std::mutex> lock(uiMutex_);
+                duiCam_ = cs;
+            }
+        }
+    }
     if (!s_loggedFirst) {
         s_loggedFirst = true;
         if (auto fnFade = ResolveNative(0x04D72200)) {
@@ -4893,6 +5078,26 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     auto* dev = static_cast<IDirect3DDevice9*>(d3dDevice);
     if (!dev) return;
 
+    // Sample the render hook even when the HUD is hidden or the game loses focus.
+    const auto renderNow = std::chrono::steady_clock::now();
+    static auto windowStart = renderNow, lastRender = renderNow;
+    static unsigned intervals = 0, stalls = 0;
+    static double worstMs = 0;
+    static std::string statsLine = "Measuring frame time...";
+    double frameMs = std::chrono::duration<double,std::milli>(renderNow-lastRender).count();
+    lastRender = renderNow;
+    if (frameMs > 0) { ++intervals; worstMs = std::max(worstMs,frameMs); stalls += frameMs >= 33.333; }
+    double elapsed = std::chrono::duration<double>(renderNow-windowStart).count();
+    if (elapsed >= 1.0) {
+        char line[128];
+        std::snprintf(line,sizeof(line),"%.0f FPS  |  %.1f ms average  |  %.1f ms peak  |  %u slow frames",
+            intervals/elapsed,elapsed*1000/intervals,worstMs,stalls);
+        statsLine = line;
+        AdapterLog("[Perf] " + statsLine);
+        windowStart=renderNow; intervals=stalls=0; worstMs=0;
+    }
+    const bool statsVisible = g_showStats.load();
+    const bool netgraphVisible = g_showNetgraph.load();
     if (!g_gameHwnd) {
         D3DDEVICE_CREATION_PARAMETERS cp{};
         if (SUCCEEDED(dev->GetCreationParameters(&cp)) && cp.hFocusWindow) {
@@ -4946,7 +5151,14 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
         if (expired) CloseScriptMenu();
     }
     const bool showStartupSplash = preloadStandby_.load() && !launcherFrameLoaded_.load();
-    if (!showStartupSplash && !scriptMenuActive_.load() && !consoleOpen_.load() && !showPlayerList_.load() &&
+    bool hasDuis = false;
+    {
+        std::lock_guard<std::mutex> lock(uiMutex_);
+        for (const auto& [did, dd] : duiDraws_) {
+            if (nowMsFast <= dd.untilMs) { hasDuis = true; break; }
+        }
+    }
+    if (!statsVisible && !netgraphVisible && !hasDuis && !showStartupSplash && !scriptMenuActive_.load() && !consoleOpen_.load() && !showPlayerList_.load() &&
         nowMsFast >= notificationUntilMs_.load()) {
         return;
     }
@@ -5014,6 +5226,8 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     std::vector<std::string> menuItems;
     std::string chatInputCopy;
     std::string consoleInputCopy;
+    OverlayNetTelemetry netCopy{};
+    std::vector<std::string> resmonCopy;
     uint64_t nowMs = nowMsFast;
 
     {
@@ -5023,8 +5237,12 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
             menuTitle=scriptMenuTitle_; menuItems=scriptMenuItems_;
             menuHover=scriptMenuHover_; menuPage=scriptMenuPage_; menuPages=scriptMenuPages_;
         }
-        playersCopy = playerList_;
-        consoleCopy = consoleLines_;
+        if (showPlayerList_) playersCopy = playerList_;
+        if (consoleOpen_) consoleCopy = consoleLines_;
+        if (netgraphVisible) {
+            netCopy = netTelemetry_;
+            resmonCopy = resmonLines_;
+        }
         consoleOpenCopy = consoleOpen_.load();
         showListCopy = showPlayerList_.load();
         consoleInputCopy = consoleInput_;
@@ -5035,7 +5253,15 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     static std::string lastSurface;
     std::string surfaceKey=std::to_string(menuCopy)+"|"+menuTitle+"|"+std::to_string(menuHover)+
         "|"+std::to_string(menuPage)+"|"+std::to_string(menuPages)+
-        "|"+std::to_string(consoleOpenCopy)+"|"+std::to_string(showListCopy)+"|"+consoleInputCopy+"|"+notif;
+        "|"+std::to_string(consoleOpenCopy)+"|"+std::to_string(showListCopy)+"|"+consoleInputCopy+"|"+notif+
+        "|ng="+std::to_string(netgraphVisible);
+    if (statsVisible) surfaceKey += statsLine;
+    if (netgraphVisible) {
+        surfaceKey += "|" + std::to_string(netCopy.rttMs) + "|" + std::to_string(netCopy.txBytesPerSec) +
+                      "|" + std::to_string(netCopy.rxBytesPerSec) + "|" + std::to_string(netCopy.clones) +
+                      "|" + statsLine;
+        for (const auto& rl : resmonCopy) surfaceKey += "|" + rl;
+    }
     for(auto& s:menuItems) surfaceKey+="|"+s;
     for(auto& s:consoleCopy) surfaceKey+="|"+s;
     for(auto& p:playersCopy) surfaceKey+="|"+p.name+std::to_string(p.id)+std::to_string(p.pingMs);
@@ -5084,6 +5310,37 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     }
 
     } // HUD content
+    if (statsVisible && !menuCopy) DrawHudTextLine(14,HUD_H-58,RGB(225,238,245),statsLine);
+    if (netgraphVisible && !menuCopy) {
+        const int gx = HUD_W - 430;
+        RECT ngRect{gx - 10, 8, HUD_W - 8, 250};
+        HBRUSH ngBg = CreateSolidBrush(RGB(14, 18, 26));
+        FillRect(g_memDc, &ngRect, ngBg);
+        DeleteObject(ngBg);
+        DrawHudTextLine(gx, 12, RGB(249, 115, 22), "FOURM NETGRAPH & RESMON (F9)");
+        DrawHudTextLine(gx, 32, RGB(226, 232, 240), statsLine);
+        char netBuf[192];
+        std::snprintf(netBuf, sizeof(netBuf),
+            "RTT: %ums  Loss/Retry: %u/%u  TX: %.1f KB/s  RX: %.1f KB/s",
+            netCopy.rttMs, netCopy.gaps, netCopy.retries,
+            netCopy.txBytesPerSec / 1024.0, netCopy.rxBytesPerSec / 1024.0);
+        DrawHudTextLine(gx, 52, RGB(56, 189, 248), netBuf);
+        std::snprintf(netBuf, sizeof(netBuf),
+            "Clones: %u  Players: %u  Vehicles: %u  SyncUs: %.0f",
+            netCopy.clones, netCopy.remotePlayers, netCopy.remoteVehicles, syncUs_);
+        DrawHudTextLine(gx, 72, RGB(148, 163, 184), netBuf);
+        DrawHudTextLine(gx, 96, RGB(249, 115, 22), "RESOURCE MONITOR (CPU / tick):");
+        int ry = 116;
+        if (resmonCopy.empty()) {
+            DrawHudTextLine(gx, ry, RGB(148, 163, 184), "  (sampling active Lua threads...)");
+        } else {
+            for (const auto& rl : resmonCopy) {
+                DrawHudTextLine(gx, ry, RGB(74, 222, 128), "  " + rl);
+                ry += 18;
+                if (ry > 234) break;
+            }
+        }
+    }
     auto* px = static_cast<uint32_t*>(g_dibBits);
     for (int i = 0; i < HUD_W * HUD_H; ++i) {
         if ((px[i] & 0x00FFFFFFu) != 0) {
@@ -5110,7 +5367,7 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
         dev->Clear(1, &conBg, D3DCLEAR_TARGET, D3DCOLOR_ARGB(225, 9, 12, 18), 1.0f, 0);
     }
     }
-    if (menuCopy || consoleOpenCopy || showListCopy || !notif.empty()) {
+    if (statsVisible || netgraphVisible || menuCopy || consoleOpenCopy || showListCopy || !notif.empty()) {
     dev->SetPixelShader(nullptr);
     dev->SetVertexShader(nullptr);
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -5137,6 +5394,129 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     };
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(HudVertex));
     }
+    }
+
+    if (hasDuis) {
+        std::vector<Dui3DDraw> drawsCopy;
+        CamSnapshot camCopy{};
+        DuiFrameFetcherFn fetcher;
+        {
+            std::lock_guard<std::mutex> lock(uiMutex_);
+            camCopy = duiCam_;
+            fetcher = duiFetcher_;
+            for (const auto& [did, dd] : duiDraws_) {
+                if (nowMsFast <= dd.untilMs) drawsCopy.push_back(dd);
+            }
+        }
+        D3DVIEWPORT9 vp{};
+        if (camCopy.valid && fetcher && SUCCEEDED(dev->GetViewport(&vp)) && vp.Width > 0 && vp.Height > 0) {
+            constexpr float kD2R = 0.01745329252f;
+            auto makeBasis = [&](const Vec3& rotDeg, Vec3& outRight, Vec3& outFwd, Vec3& outUp) {
+                float p = rotDeg.x * kD2R;
+                float r = rotDeg.y * kD2R;
+                float y = rotDeg.z * kD2R;
+                float cp = std::cos(p), sp = std::sin(p);
+                float cy = std::cos(y), sy = std::sin(y);
+                Vec3 fwd{-sy * cp, cy * cp, sp};
+                Vec3 r0{cy, sy, 0.0f};
+                Vec3 u0{
+                    r0.y * fwd.z - r0.z * fwd.y,
+                    r0.z * fwd.x - r0.x * fwd.z,
+                    r0.x * fwd.y - r0.y * fwd.x
+                };
+                // Normalize u0 (cross(right, forward) Wait: at yaw=0, fwd=(0,1,0), r0=(1,0,0), cross(r0, fwd)=(0,0,1)=+Z UP!)
+                float cr = std::cos(r), sr = std::sin(r);
+                outFwd = fwd;
+                outRight = {r0.x * cr + u0.x * sr, r0.y * cr + u0.y * sr, r0.z * cr + u0.z * sr};
+                outUp = {u0.x * cr - r0.x * sr, u0.y * cr - r0.y * sr, u0.z * cr - r0.z * sr};
+            };
+            Vec3 cRight{}, cFwd{}, cUp{};
+            makeBasis(camCopy.rotDeg, cRight, cFwd, cUp);
+            float fovY = std::clamp(camCopy.fovDeg, 15.0f, 135.0f) * kD2R;
+            float tanY = std::tan(fovY * 0.5f);
+            float tanX = tanY * (static_cast<float>(vp.Width) / static_cast<float>(vp.Height));
+
+            auto projectPt = [&](const Vec3& wp, float& sx, float& sy, float& depth) -> bool {
+                Vec3 d{wp.x - camCopy.pos.x, wp.y - camCopy.pos.y, wp.z - camCopy.pos.z};
+                depth = d.x * cFwd.x + d.y * cFwd.y + d.z * cFwd.z;
+                if (depth <= 0.1f) return false;
+                float vx = d.x * cRight.x + d.y * cRight.y + d.z * cRight.z;
+                float vy = d.x * cUp.x + d.y * cUp.y + d.z * cUp.z;
+                float ndcX = vx / (depth * tanX);
+                float ndcY = vy / (depth * tanY);
+                sx = vp.X + (0.5f + 0.5f * ndcX) * vp.Width;
+                sy = vp.Y + (0.5f - 0.5f * ndcY) * vp.Height;
+                return std::isfinite(sx) && std::isfinite(sy);
+            };
+
+            dev->SetPixelShader(nullptr);
+            dev->SetVertexShader(nullptr);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            dev->SetFVF(HUD_FVF);
+
+            std::vector<uint32_t> argb;
+            for (const auto& dr : drawsCopy) {
+                auto& dtex = g_duiTextures[dr.duiId];
+                int fw = 0, fh = 0;
+                if (fetcher(dr.duiId, dtex.rev, fw, fh, argb) && fw > 0 && fh > 0 && argb.size() >= static_cast<size_t>(fw) * fh) {
+                    if (!dtex.tex || dtex.w != fw || dtex.h != fh) {
+                        if (dtex.tex) { dtex.tex->Release(); dtex.tex = nullptr; }
+                        if (SUCCEEDED(dev->CreateTexture(static_cast<UINT>(fw), static_cast<UINT>(fh), 1,
+                                                         D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dtex.tex, nullptr))) {
+                            dtex.w = fw;
+                            dtex.h = fh;
+                        }
+                    }
+                    if (dtex.tex) {
+                        D3DLOCKED_RECT lr{};
+                        if (SUCCEEDED(dtex.tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+                            for (int row = 0; row < fh; ++row) {
+                                std::memcpy(static_cast<uint8_t*>(lr.pBits) + row * lr.Pitch,
+                                            argb.data() + static_cast<size_t>(row) * fw,
+                                            static_cast<size_t>(fw) * 4);
+                            }
+                            dtex.tex->UnlockRect(0);
+                        }
+                    }
+                }
+                if (!dtex.tex) continue;
+
+                Vec3 qR{}, qF{}, qU{};
+                if (std::abs(dr.rotDeg.x) < 0.01f && std::abs(dr.rotDeg.y) < 0.01f && std::abs(dr.rotDeg.z) < 0.01f) {
+                    // Billboard facing camera when no rotation specified
+                    qR = cRight;
+                    qU = cUp;
+                } else {
+                    makeBasis(dr.rotDeg, qR, qF, qU);
+                }
+                float hw = dr.w * 0.5f, hh = dr.h * 0.5f;
+                Vec3 tl{dr.pos.x - qR.x * hw + qU.x * hh, dr.pos.y - qR.y * hw + qU.y * hh, dr.pos.z - qR.z * hw + qU.z * hh};
+                Vec3 tr{dr.pos.x + qR.x * hw + qU.x * hh, dr.pos.y + qR.y * hw + qU.y * hh, dr.pos.z + qR.z * hw + qU.z * hh};
+                Vec3 bl{dr.pos.x - qR.x * hw - qU.x * hh, dr.pos.y - qR.y * hw - qU.y * hh, dr.pos.z - qR.z * hw - qU.z * hh};
+                Vec3 br{dr.pos.x + qR.x * hw - qU.x * hh, dr.pos.y + qR.y * hw - qU.y * hh, dr.pos.z + qR.z * hw - qU.z * hh};
+                float sx0, sy0, d0, sx1, sy1, d1, sx2, sy2, d2, sx3, sy3, d3;
+                if (!projectPt(tl, sx0, sy0, d0) || !projectPt(tr, sx1, sy1, d1) ||
+                    !projectPt(bl, sx2, sy2, d2) || !projectPt(br, sx3, sy3, d3)) {
+                    continue;
+                }
+                uint32_t alphaByte = static_cast<uint32_t>(std::clamp(dr.alpha, 0.0f, 1.0f) * 255.0f);
+                DWORD col = (alphaByte << 24) | 0x00FFFFFFu;
+                HudVertex quad[4] = {
+                    {sx0, sy0, 0.0f, 1.0f / d0, col, 0.0f, 0.0f},
+                    {sx1, sy1, 0.0f, 1.0f / d1, col, 1.0f, 0.0f},
+                    {sx2, sy2, 0.0f, 1.0f / d2, col, 0.0f, 1.0f},
+                    {sx3, sy3, 0.0f, 1.0f / d3, col, 1.0f, 1.0f},
+                };
+                dev->SetTexture(0, dtex.tex);
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(HudVertex));
+            }
+            dev->SetTexture(0, nullptr);
+        }
     }
 
     sb->Apply();
@@ -5292,6 +5672,10 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             consoleOpen_ = !consoleOpen_;
             return true;
         }
+        if (wParam == VK_F9) {
+            ToggleNetgraph();
+            return true;
+        }
         if (wParam == VK_TAB && !consoleOpen_) {
             showPlayerList_ = true;
             return false;
@@ -5303,7 +5687,12 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             }
             if (wParam == VK_RETURN) {
                 if (!consoleInput_.empty()) {
-                    if (consoleInput_ == "clear") {
+                    if (consoleInput_ == "/stats" || consoleInput_ == "stats") {
+                        g_showStats.store(!g_showStats.load());
+                    } else if (consoleInput_ == "/netgraph" || consoleInput_ == "netgraph" ||
+                               consoleInput_ == "/resmon" || consoleInput_ == "resmon") {
+                        ToggleNetgraph();
+                    } else if (consoleInput_ == "clear") {
                         std::lock_guard<std::mutex> lock(uiMutex_);
                         consoleLines_.clear();
                     } else if (onConsoleCmd_) {
@@ -5338,6 +5727,55 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
         }
     }
     return false;
+}
+
+void GTAIVAdapter::SetNetworkTelemetry(const OverlayNetTelemetry& stats) {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    netTelemetry_ = stats;
+}
+
+void GTAIVAdapter::SetResmonLines(const std::vector<std::string>& lines) {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    resmonLines_ = lines;
+}
+
+void GTAIVAdapter::ToggleNetgraph() {
+    g_showNetgraph.store(!g_showNetgraph.load());
+}
+
+void GTAIVAdapter::SetDuiFrameFetcher(DuiFrameFetcherFn fn) {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    duiFetcher_ = std::move(fn);
+}
+
+void GTAIVAdapter::SubmitDui3D(uint32_t duiId, const Vec3& pos, float wMeters, float hMeters, const Vec3& rotDeg, float alpha) {
+    if (!duiId || wMeters <= 0.01f || hMeters <= 0.01f) return;
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    duiDraws_[duiId] = Dui3DDraw{duiId, pos, wMeters, hMeters, rotDeg, alpha, UdpSocket::NowMs() + 140};
+}
+
+void GTAIVAdapter::AttachDuiToVehicle(uint32_t duiId, uint32_t carHandle, const Vec3& offset,
+                                      float wMeters, float hMeters, const Vec3& rotDeg, float alpha) {
+    if (!duiId || !carHandle || wMeters <= 0.01f || hMeters <= 0.01f) return;
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    duiVehAttachments_[duiId] = DuiVehAttach{duiId, carHandle, offset, wMeters, hMeters, rotDeg, alpha};
+}
+
+void GTAIVAdapter::DetachDui(uint32_t duiId) {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    duiVehAttachments_.erase(duiId);
+}
+
+void GTAIVAdapter::RemoveDuiVisual(uint32_t duiId) {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    duiVehAttachments_.erase(duiId);
+    duiDraws_.erase(duiId);
+}
+
+void GTAIVAdapter::ClearDuiVisuals() {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    duiVehAttachments_.clear();
+    duiDraws_.clear();
 }
 
 } // namespace fourm::client
