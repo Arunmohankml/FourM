@@ -181,7 +181,7 @@ private:
     std::vector<std::string> scriptMenuItems_;
     int scriptMenuPage_=1, scriptMenuPages_=1, scriptMenuHover_=-1;
     uint64_t scriptMenuUpdated_=0;
-    bool menuKeys_[16]={};
+    bool menuKeys_[20]={};
     uint64_t metricStart_ = 0, frames_ = 0, deviations_ = 0, hardSnaps_ = 0;
     double syncUs_ = 0, deviationSum_ = 0, worstUs_ = 0;
     struct RemotePedHandle {

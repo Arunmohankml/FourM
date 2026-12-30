@@ -5071,11 +5071,13 @@ std::pair<int,int> GTAIVAdapter::ScriptMenuFrame(const std::string& title,
     std::lock_guard<std::mutex> lock(uiMutex_);
     if(!g_gameHwnd || GetForegroundWindow()!=g_gameHwnd) return {-1,0};
     bool opened=!scriptMenuActive_.exchange(true);
-    if (opened) {
+    int pageHover=0;
+    if(opened) {
         menuWheel_.store(0);
-        int keys[16]={VK_LBUTTON,VK_RBUTTON,VK_ESCAPE,VK_BACK,VK_PRIOR,VK_NEXT,
-                  '1','2','3','4','5','6','7','8','9','0'};
-        for(int i=0;i<16;i++) menuKeys_[i]=(GetAsyncKeyState(keys[i])&0x8000)!=0;
+        int keys[20]={VK_LBUTTON,VK_RBUTTON,VK_ESCAPE,VK_BACK,VK_PRIOR,VK_NEXT,
+                  '1','2','3','4','5','6','7','8','9','0',
+                  VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN};
+        for(int i=0;i<20;i++) menuKeys_[i]=(GetAsyncKeyState(keys[i])&0x8000)!=0;
         do { ++g_menuCursorAdjust; } while(ShowCursor(TRUE)<0 && g_menuCursorAdjust<4);
         ClipCursor(nullptr);
     }
@@ -5087,15 +5089,21 @@ std::pair<int,int> GTAIVAdapter::ScriptMenuFrame(const std::string& title,
        && rc.right>0 && rc.bottom>0) {
         float x=float(pt.x)/rc.right, y=float(pt.y)/rc.bottom;
         if(x>=.64f && x<.98f && y>=.08f && y<.82f) {
+            float col=(x-.64f)/.34f*HUD_W;
             float row=(y-.08f)/.74f*HUD_H;
             int i=int((row-62)/34);
-            if(row>=62 && i>=0 && size_t(i)<items.size()) scriptMenuHover_=i;
+            if(row>=62 && row<402 && i>=0 && size_t(i)<items.size()) scriptMenuHover_=i;
+            else if(pages>1 && row>=404 && row<=442) {
+                if(col>=HUD_W-190 && col<=HUD_W-102) pageHover=-1;
+                else if(col>=HUD_W-96 && col<=HUD_W-10) pageHover=1;
+            }
         }
     }
-    int keys[16]={VK_LBUTTON,VK_RBUTTON,VK_ESCAPE,VK_BACK,VK_PRIOR,VK_NEXT,
-                  '1','2','3','4','5','6','7','8','9','0'};
-    bool edge[16]{};
-    for(int i=0;i<16;i++) {
+    int keys[20]={VK_LBUTTON,VK_RBUTTON,VK_ESCAPE,VK_BACK,VK_PRIOR,VK_NEXT,
+                  '1','2','3','4','5','6','7','8','9','0',
+                  VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN};
+    bool edge[20]{};
+    for(int i=0;i<20;i++) {
         bool down=(GetAsyncKeyState(keys[i])&0x8000)!=0;
         edge[i]=down && !menuKeys_[i]; menuKeys_[i]=down;
     }
@@ -5104,7 +5112,8 @@ std::pair<int,int> GTAIVAdapter::ScriptMenuFrame(const std::string& title,
     else if(edge[0] && scriptMenuHover_>=0) selected=scriptMenuHover_+1;
     else for(int i=6;i<16;i++) if(edge[i] && size_t(i-6)<items.size()) selected=i-5;
     int wheel=menuWheel_.exchange(0);
-    int change=edge[4] ? -1 : edge[5] ? 1 : wheel>0 ? -1 : wheel<0 ? 1 : 0;
+    int change=edge[4] || edge[16] || edge[18] ? -1 : edge[5] || edge[17] || edge[19] ? 1 : wheel>0 ? -1 : wheel<0 ? 1 : 0;
+    if(edge[0] && pageHover!=0) change=pageHover;
     return {selected,change};
 }
 
@@ -5398,7 +5407,13 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
             DrawHudTextLine(18,y+5,RGB(235,238,242),std::to_string((int(i)+1)%10)+". "+menuItems[i]);
         }
         DrawHudTextLine(18,412,RGB(180,190,204),"Page "+std::to_string(menuPage)+"/"+
-            std::to_string(menuPages)+"   PgUp/PgDn   Esc / RMB");
+            std::to_string(menuPages)+"   Arrows / PgUp-PgDn / Wheel   Esc");
+        if(menuPages>1) {
+            fill(HUD_W-190,406,HUD_W-102,438,menuPage>1 ? RGB(55,91,122) : RGB(32,36,42));
+            DrawHudTextLine(HUD_W-176,412,RGB(255,255,255),"< Prev");
+            fill(HUD_W-96,406,HUD_W-10,438,menuPage<menuPages ? RGB(55,91,122) : RGB(32,36,42));
+            DrawHudTextLine(HUD_W-80,412,RGB(255,255,255),"Next >");
+        }
     }
     if (!menuCopy && (consoleOpenCopy || showListCopy || !notif.empty())) {
     DrawHudTextLine(14, 10, RGB(249, 115, 22), "FOURM GTA IV MP  |  TAB: Players  F8: Console");
