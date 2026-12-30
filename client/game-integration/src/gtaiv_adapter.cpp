@@ -5785,8 +5785,20 @@ std::string GTAIVAdapter::GetRemotePlayerName(uint16_t serverId) const {
 bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intptr_t lParam) {
     if (msg == WM_APP + 78 && g_gameHwnd) {
         HWND root = GetAncestor(g_gameHwnd, GA_ROOT);
-        if (root) SetForegroundWindow(root);
+        if (root) {
+            SetForegroundWindow(root);
+            BringWindowToTop(root);
+        } else {
+            SetForegroundWindow(g_gameHwnd);
+        }
+        SetActiveWindow(g_gameHwnd);
         ::SetFocus(g_gameHwnd);
+        // Re-notify GTA IV's original WndProc so DirectInput mouse/camera immediately re-acquires after closing NUI (e.g. chat).
+        if (g_origWndProc) {
+            CallWindowProcW(g_origWndProc, g_gameHwnd, WM_ACTIVATEAPP, TRUE, 0);
+            CallWindowProcW(g_origWndProc, g_gameHwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            CallWindowProcW(g_origWndProc, g_gameHwnd, WM_SETFOCUS, 0, 0);
+        }
         return true;
     }
     // Keep GTA IV running live when switching to other windows (Chrome, ChatGPT, etc.) in windowed mode.
