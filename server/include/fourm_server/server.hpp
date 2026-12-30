@@ -156,6 +156,9 @@ private:
     };
     std::unordered_map<uint32_t,VehicleCadence> carRates_;
     std::unordered_map<uint32_t, uint64_t> lastImpactPairMs_;
+    std::unordered_map<uint16_t, uint64_t> lastVehCreateMs_;
+    struct RecentExplosion { Vec3 pos{}; uint64_t stampMs = 0; };
+    std::vector<RecentExplosion> recentExplosions_;
     uint64_t sampleStart_ = 0, tickCount_ = 0, windowBytes_ = 0, windowSnapshots_ = 0;
     uint64_t lastSnapshotBroadcastMs_ = 0;
     uint64_t lastRebalanceMs_ = 0;

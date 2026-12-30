@@ -763,7 +763,7 @@ void TestReplicationArchitecture() {
     PlayerStateSnapshot pa{}, pb{};
     pa.playerId = 7; pa.modelHash = 0x879495E2u;
     pb = pa;
-    pb.extraFlags |= PEF_CLIMBING;
+    pb.extraFlags |= (PEF_CLIMBING | PEF_COVER | PEF_INVISIBLE);
     pb.moveFlags |= PMF_RELOADING;
     pb.appearance.drawable[2] = 5;
     pb.appearance.texture[2] = 2;
@@ -777,13 +777,15 @@ void TestReplicationArchitecture() {
     ByteReader pr(pw.Data().data(), pw.Data().size());
     uint32_t pNid = 0, pVer = 0, pEp = 0; uint16_t pOutMask = 0;
     assert(ReadPlayerDelta(pr, pNid, pVer, pEp, pOutMask, pOut) && pr.Remaining() == 0);
-    assert(pOut.appearance.drawable[2] == 5 && pOut.appearance.propIndex[0] == 1 && (pOut.extraFlags & PEF_CLIMBING));
+    assert(pOut.appearance.drawable[2] == 5 && pOut.appearance.propIndex[0] == 1 &&
+           (pOut.extraFlags & (PEF_CLIMBING | PEF_COVER | PEF_INVISIBLE)) == (PEF_CLIMBING | PEF_COVER | PEF_INVISIBLE));
 
     VehicleStateSnapshot vx1 = v1, vx2 = v1;
     vx2.windowBrokenMask = 0x0A;
     vx2.extrasMask = 0x0015;
     vx2.livery = 3;
     vx2.dirtLevel = 64;
+    vx2.radioStation = 4;
     uint16_t vxMask = ComputeVehicleDirtyMask(vx1, vx2);
     assert(vxMask == VSG_EXTRAS);
     ByteWriter vxw;
@@ -792,7 +794,8 @@ void TestReplicationArchitecture() {
     ByteReader vxr(vxw.Data().data(), vxw.Data().size());
     uint32_t vxNid = 0, vxVer = 0, vxEp = 0; uint16_t vxOutMask = 0;
     assert(ReadVehicleDelta(vxr, vxNid, vxVer, vxEp, vxOutMask, vxOut) && vxr.Remaining() == 0);
-    assert(vxOut.windowBrokenMask == 0x0A && vxOut.extrasMask == 0x0015 && vxOut.livery == 3 && vxOut.dirtLevel == 64);
+    assert(vxOut.windowBrokenMask == 0x0A && vxOut.extrasMask == 0x0015 &&
+           vxOut.livery == 3 && vxOut.dirtLevel == 64 && vxOut.radioStation == 4);
 
     std::cout << "[Replication] SyncTree delta=" << dw.Data().size()
               << "B, interest culling, stale-owner reject, migration epoch=" << ne->authorityEpoch << " PASS\n";

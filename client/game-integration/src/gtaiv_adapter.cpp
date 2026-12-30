@@ -882,6 +882,15 @@ constexpr uint32_t HASH_DAMAGE_CAR               = 0x2D2B208A;
 constexpr uint32_t HASH_ADD_EXPLOSION            = 0x32DA5E3A;
 constexpr uint32_t HASH_IS_EXPLOSION_IN_SPHERE   = 0x47A77D2E;
 constexpr uint32_t HASH_SET_SIREN_NO_DRIVER      = 0x47FD2517;
+constexpr uint32_t HASH_IS_PED_IN_COVER          = 0x5C825D83;
+constexpr uint32_t HASH_IS_CHAR_VISIBLE          = 0x0A0F19D1;
+constexpr uint32_t HASH_SET_CHAR_VISIBLE         = 0x04CF0105;
+constexpr uint32_t HASH_IS_CAR_IN_WATER          = 0x0FF342B2;
+constexpr uint32_t HASH_GET_RADIO_STATION_INDEX  = 0x4E493AAF;
+constexpr uint32_t HASH_RETUNE_RADIO_STATION     = 0x48ED6432;
+constexpr uint32_t HASH_SET_VEH_INTERIORLIGHT    = 0x49EA22C8;
+constexpr uint32_t HASH_SET_VEH_ALARM            = 0x0CF76EE0;
+constexpr uint32_t HASH_TRIGGER_VEH_ALARM        = 0x5E5047AC;
 constexpr uint32_t HASH_HAS_CHAR_DAMAGED_WEP    = 0x6DB26E07;
 constexpr uint32_t HASH_CLEAR_LAST_DAMAGE_ENT   = 0x0AB9317B;
 constexpr uint32_t HASH_CLEAR_LAST_WEP_DMG      = 0x718508B4;
@@ -1175,6 +1184,16 @@ static void ReadFullVehicleSnapshot(GTAIVAdapter& adapter, uint32_t carHandle, u
             InvokeNativeVoid(fnGetDirt, carHandle, reinterpret_cast<uint32_t>(&dirt));
             if (std::isfinite(dirt)) {
                 out.dirtLevel = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(dirt * 16.0f)), 0, 255));
+            }
+        }
+        if (auto fnInWater = adapter.ResolveNative(HASH_IS_CAR_IN_WATER)) {
+            if (InvokeNativeRet<int>(fnInWater, 0, carHandle) != 0) out.flags |= VF_IN_WATER;
+            else out.flags &= ~VF_IN_WATER;
+        }
+        if (out.driverPlayerId != INVALID_PLAYER_ID) {
+            if (auto fnGetRad = adapter.ResolveNative(HASH_GET_RADIO_STATION_INDEX)) {
+                int rIdx = InvokeNativeRet<int>(fnGetRad, -1);
+                out.radioStation = (rIdx >= 0 && rIdx < 255) ? static_cast<uint8_t>(rIdx) : 255;
             }
         }
     }
@@ -2373,8 +2392,16 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
         if (pendingHour_ >= 0 && pendingMinute_ >= 0) {
             syncedHour_ = pendingHour_;
             syncedMinute_ = pendingMinute_;
+            syncedTimeAnchorMs_ = nowMs;
             pendingHour_ = pendingMinute_ = -1;
             nextWorldLockMs_ = 0;
+        }
+        if (syncedHour_ >= 0 && syncedMinute_ >= 0 && syncedTimeAnchorMs_ > 0 && nowMs - syncedTimeAnchorMs_ >= 2000) {
+            uint64_t mins = (nowMs - syncedTimeAnchorMs_) / 2000;
+            syncedTimeAnchorMs_ += mins * 2000;
+            uint64_t totalMin = static_cast<uint64_t>(syncedHour_) * 60 + static_cast<uint64_t>(syncedMinute_) + mins;
+            syncedHour_ = static_cast<int>((totalMin / 60) % 24);
+            syncedMinute_ = static_cast<int>(totalMin % 60);
         }
         if (nowMs >= nextWorldLockMs_ && (syncedWeather_ >= 0 || (syncedHour_ >= 0 && syncedMinute_ >= 0))) {
             nextWorldLockMs_ = nowMs + 2000;
@@ -2677,6 +2704,16 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (auto fnClimb = ResolveNative(HASH_IS_PED_CLIMBING)) {
                     if (InvokeNativeRet<int>(fnClimb, 0, ped) != 0) {
                         snap.extraFlags |= PEF_CLIMBING;
+                    }
+                }
+                if (auto fnCov = ResolveNative(HASH_IS_PED_IN_COVER)) {
+                    if (InvokeNativeRet<int>(fnCov, 0, ped) != 0) {
+                        snap.extraFlags |= PEF_COVER;
+                    }
+                }
+                if (auto fnVis = ResolveNative(HASH_IS_CHAR_VISIBLE)) {
+                    if (InvokeNativeRet<int>(fnVis, 1, ped) == 0) {
+                        snap.extraFlags |= PEF_INVISIBLE;
                     }
                 }
                 if (localInCarNow && (snap.moveFlags & (PMF_AIMING | PMF_FIRING))) {
@@ -3136,6 +3173,13 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                                     }
                                 } else {
                                     hasPrevLocalVehRot_ = false;
+                                    uint8_t drRadio = vit->second.targetState.radioStation;
+                                    if (drRadio != 255 && drRadio != lastSyncedPassRadio_) {
+                                        if (auto fnRetune = ResolveNative(HASH_RETUNE_RADIO_STATION)) {
+                                            InvokeNativeVoid(fnRetune, static_cast<uint32_t>(drRadio));
+                                        }
+                                        lastSyncedPassRadio_ = drRadio;
+                                    }
                                 }
                             }
                         } else if (snap.seatIndex == 0) {
@@ -3150,6 +3194,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                     prevHKey_ = false;
                     hasPrevLocalVehRot_ = false;
+                    lastSyncedPassRadio_ = 255;
                     // Capture doors opened/broken on foot on nearby unoccupied network cars.
                     if (nowMs >= nextDoorScanMs_) {
                         nextDoorScanMs_ = nowMs + 100;
@@ -3474,6 +3519,21 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             if ((vh.lastFlags ^ ts.flags) & VF_SIREN_NO_DRIVER) {
                 if (auto fnSirenNoDrv = ResolveNative(HASH_SET_SIREN_NO_DRIVER)) {
                     InvokeNativeVoid(fnSirenNoDrv, h, uint32_t((ts.flags & VF_SIREN_NO_DRIVER) ? 1 : 0));
+                }
+            }
+            if ((vh.lastFlags ^ ts.flags) & VF_INTERIOR_LIGHT) {
+                if (auto fnIntLt = ResolveNative(HASH_SET_VEH_INTERIORLIGHT)) {
+                    InvokeNativeVoid(fnIntLt, h, uint32_t((ts.flags & VF_INTERIOR_LIGHT) ? 1 : 0));
+                }
+            }
+            if ((vh.lastFlags ^ ts.flags) & VF_ALARM) {
+                if (auto fnSetAlm = ResolveNative(HASH_SET_VEH_ALARM)) {
+                    InvokeNativeVoid(fnSetAlm, h, uint32_t((ts.flags & VF_ALARM) ? 1 : 0));
+                }
+                if (ts.flags & VF_ALARM) {
+                    if (auto fnTrigAlm = ResolveNative(HASH_TRIGGER_VEH_ALARM)) {
+                        InvokeNativeVoid(fnTrigAlm, h);
+                    }
                 }
             }
             if (vh.kind == VehicleKind::Aircraft && (ts.flags & VF_ENGINE_ON) && now >= vh.nextHeliBladesMs) {
@@ -3851,6 +3911,13 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
             }
 
             // Sync health, armour & death state
+            bool invisNow = (rp.targetState.extraFlags & PEF_INVISIBLE) != 0;
+            if (invisNow != rp.wasInvisible) {
+                if (auto fnSetVis = ResolveNative(HASH_SET_CHAR_VISIBLE)) {
+                    InvokeNativeVoid(fnSetVis, rp.nativeHandle, uint32_t(invisNow ? 0 : 1));
+                }
+                rp.wasInvisible = invisNow;
+            }
             bool isDead = ((rp.targetState.moveFlags & PMF_DEAD) != 0) || (rp.targetState.health <= 0.0f);
             if (isDead != rp.wasDead) {
                 rp.wasDead = isDead;

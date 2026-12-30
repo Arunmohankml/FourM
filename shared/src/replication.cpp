@@ -68,7 +68,7 @@ uint16_t ComputePlayerDirtyMask(const PlayerStateSnapshot& prev, const PlayerSta
     }
     constexpr uint16_t kLocoBits = PMF_JUMPING | PMF_FALLING | PMF_SWIMMING | PMF_CROUCHING;
     if (((prev.moveFlags ^ cur.moveFlags) & kLocoBits) != 0 ||
-        ((prev.extraFlags ^ cur.extraFlags) & (PEF_CLIMBING | PEF_DRIVEBY)) != 0) {
+        ((prev.extraFlags ^ cur.extraFlags) & (PEF_CLIMBING | PEF_DRIVEBY | PEF_COVER | PEF_INVISIBLE)) != 0) {
         m |= PSG_LOCOMOTION;
     }
     constexpr uint16_t kCombatBits = PMF_AIMING | PMF_FIRING | PMF_MELEE | PMF_RELOADING;
@@ -118,7 +118,7 @@ uint16_t ComputeVehicleDirtyMask(const VehicleStateSnapshot& prev, const Vehicle
         ChangedF(prev.brake, cur.brake, 0.01f)) {
         m |= VSG_CONTROLS;
     }
-    constexpr uint16_t kEngineFlags = VF_ENGINE_ON | VF_LIGHTS_ON | VF_SIREN_ON | VF_HORN_ON | VF_HANDBRAKE | VF_IN_AIR | VF_UPSIDEDOWN | VF_SIREN_NO_DRIVER;
+    constexpr uint16_t kEngineFlags = VF_ENGINE_ON | VF_LIGHTS_ON | VF_SIREN_ON | VF_HORN_ON | VF_HANDBRAKE | VF_IN_AIR | VF_UPSIDEDOWN | VF_SIREN_NO_DRIVER | VF_INTERIOR_LIGHT | VF_ALARM | VF_IN_WATER;
     if (ChangedF(prev.engineHealth, cur.engineHealth, 0.5f) ||
         ((prev.flags ^ cur.flags) & kEngineFlags) != 0) {
         m |= VSG_ENGINE;
@@ -156,7 +156,7 @@ uint16_t ComputeVehicleDirtyMask(const VehicleStateSnapshot& prev, const Vehicle
         m |= VSG_APPEARANCE;
     }
     if (prev.windowBrokenMask != cur.windowBrokenMask || prev.extrasMask != cur.extrasMask ||
-        prev.livery != cur.livery || prev.dirtLevel != cur.dirtLevel) {
+        prev.livery != cur.livery || prev.dirtLevel != cur.dirtLevel || prev.radioStation != cur.radioStation) {
         m |= VSG_EXTRAS;
     }
     return m;
@@ -401,6 +401,7 @@ void WriteVehicleDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uin
         w.WriteU16(st.extrasMask);
         w.WriteU8(st.livery);
         w.WriteU8(st.dirtLevel);
+        w.WriteU8(st.radioStation);
     }
 }
 
@@ -471,6 +472,7 @@ bool ReadVehicleDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, ui
         inOut.extrasMask = r.ReadU16();
         inOut.livery = r.ReadU8();
         inOut.dirtLevel = r.ReadU8();
+        inOut.radioStation = r.ReadU8();
     }
     return r.Ok();
 }

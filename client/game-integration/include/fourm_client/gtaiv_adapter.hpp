@@ -192,6 +192,7 @@ private:
         uint32_t lastWeapon = 0;
         uint32_t lastAppearanceHash = 0;
         bool wasReloading = false;
+        bool wasInvisible = false;
         uint64_t nextReloadAnimMs = 0;
         uint32_t lastVehicleId = INVALID_ENTITY_ID;
         int8_t lastSeatIndex = -1;
@@ -233,6 +234,7 @@ private:
         uint64_t nextHandbrakeMs = 0;
         bool wasHandbrake = false;
         uint64_t nextHeliBladesMs = 0;
+        uint8_t lastRadioStation = 255;
         VehicleStateSnapshot targetState;
     };
 
@@ -257,6 +259,8 @@ private:
     int syncedWeather_ = -1;
     int syncedHour_ = -1;
     int syncedMinute_ = -1;
+    uint64_t syncedTimeAnchorMs_ = 0;
+    uint8_t lastSyncedPassRadio_ = 255;
     uint64_t nextWorldLockMs_ = 0;
     uint64_t nextDensitySuppressMs_ = 0;
     uint64_t nextDoorScanMs_ = 0;

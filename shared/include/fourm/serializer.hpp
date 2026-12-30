@@ -112,12 +112,13 @@ public:
             WriteU32(0x31524456); // VDR1 continuous vehicle door angle ratios
             for (int d = 0; d < 6; ++d) WriteU8(st.doorAngle[d]);
         }
-        if (st.windowBrokenMask || st.extrasMask || st.livery || st.dirtLevel) {
-            WriteU32(0x31584556); // VEX1 windows, extras, livery, dirt
+        if (st.windowBrokenMask || st.extrasMask || st.livery || st.dirtLevel || st.radioStation != 255) {
+            WriteU32(0x31584556); // VEX1 windows, extras, livery, dirt, radio
             WriteU8(st.windowBrokenMask);
             WriteU16(st.extrasMask);
             WriteU8(st.livery);
             WriteU8(st.dirtLevel);
+            WriteU8(st.radioStation);
         }
     }
 
@@ -298,6 +299,7 @@ public:
                 st.extrasMask = ReadU16();
                 st.livery = ReadU8();
                 st.dirtLevel = ReadU8();
+                if (Remaining() >= 1) st.radioStation = ReadU8();
             }
         }
         return st;

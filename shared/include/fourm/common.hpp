@@ -125,6 +125,9 @@ enum VehicleFlags : uint16_t {
     VF_IN_AIR          = 1 << 8,
     VF_UPSIDEDOWN      = 1 << 9,
     VF_SIREN_NO_DRIVER = 1 << 10,
+    VF_INTERIOR_LIGHT  = 1 << 11,
+    VF_ALARM           = 1 << 12,
+    VF_IN_WATER        = 1 << 13,
 };
 
 enum PlayerExtraFlags : uint8_t {
@@ -132,6 +135,8 @@ enum PlayerExtraFlags : uint8_t {
     PEF_CLIMBING   = 1 << 0,
     PEF_DRIVEBY    = 1 << 1,
     PEF_APPEARANCE = 1 << 2,
+    PEF_COVER      = 1 << 3,
+    PEF_INVISIBLE  = 1 << 4,
 };
 
 struct PlayerAppearance {
@@ -203,6 +208,7 @@ struct VehicleStateSnapshot {
     uint16_t extrasMask = 0;
     uint8_t livery = 0;
     uint8_t dirtLevel = 0;
+    uint8_t radioStation = 255;
 };
 
 struct PedStateSnapshot {

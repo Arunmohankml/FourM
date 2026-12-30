@@ -712,6 +712,19 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         uint32_t eid = INVALID_ENTITY_ID;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            auto lastCr = lastVehCreateMs_.find(senderId);
+            if (lastCr != lastVehCreateMs_.end() && nowMs - lastCr->second < 350) {
+                return;
+            }
+            size_t ownedCount = 0;
+            for (const auto& [vid, cur] : vehicles_) {
+                if (cur.ownerPlayerId == senderId) ++ownedCount;
+            }
+            if (ownedCount >= 16) {
+                Logger::Log(LogLevel::Warn, "Security", "Rejected VehicleCreate from player=" + std::to_string(senderId) + " (owned limit reached)");
+                return;
+            }
+            lastVehCreateMs_[senderId] = nowMs;
             eid = nextEntityId_++;
             vs.entityId = eid;
             vs.ownerPlayerId = senderId;
@@ -808,6 +821,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 dst.extrasMask = vs.extrasMask;
                 dst.livery = vs.livery;
                 dst.dirtLevel = vs.dirtLevel;
+                dst.radioStation = vs.radioStation;
                 dst.timestampMs = carRates_[vs.entityId].Stamp(dst.timestampMs, vs.timestampMs,
                                                                static_cast<uint32_t>(nowMs));
                 uint16_t vdirty = VSG_NONE;
@@ -1032,6 +1046,23 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         if (!ReadGameEvent(r, ev) || r.Remaining() != 0) return;
         ev.sourcePlayerId = senderId;
         std::lock_guard<std::mutex> lock(mutex_);
+        auto srcIt = players_.find(senderId);
+        const Vec3 srcPos = (srcIt != players_.end()) ? srcIt->second.state.position : Vec3{};
+        if (ev.eventType == GameEventType::Explosion) {
+            if (!IsFiniteVec3(ev.vecA) || !std::isfinite(ev.valueA) ||
+                (srcIt != players_.end() && (ev.vecA - srcPos).LengthSq() > 160.0f * 160.0f)) {
+                ++repWorld_.MutableMetrics().rejectedStaleUpdates;
+                return;
+            }
+            ev.valueA = std::clamp(ev.valueA, 0.5f, 25.0f);
+            std::erase_if(recentExplosions_, [&](const RecentExplosion& rx) { return nowMs - rx.stampMs > 500; });
+            for (const auto& rx : recentExplosions_) {
+                if ((rx.pos - ev.vecA).LengthSq() <= 16.0f && nowMs - rx.stampMs <= 350) {
+                    return; // Deduplicate identical explosion reports
+                }
+            }
+            recentExplosions_.push_back({ev.vecA, nowMs});
+        }
         // Validate authority for entity-scoped events
         if (ev.netId != INVALID_ENTITY_ID) {
             const NetEntity* ent = repWorld_.Find(ev.netId);
@@ -1044,8 +1075,6 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         ++repWorld_.MutableMetrics().eventsSent;
         ByteWriter ew;
         WriteGameEvent(ew, ev);
-        auto srcIt = players_.find(senderId);
-        const Vec3 srcPos = (srcIt != players_.end()) ? srcIt->second.state.position : Vec3{};
         for (auto& [oid, op] : players_) {
             if (oid == senderId || !op.replication) continue;
             if (srcIt == players_.end() || (op.state.position - srcPos).LengthSq() <= 290.0f * 290.0f) {
