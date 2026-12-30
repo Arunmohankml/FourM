@@ -274,6 +274,98 @@ void PaintMatteSplashToHdc(HDC hdc, const RECT& rc) {
     }
 }
 
+struct FourMDisplayConfig {
+    int mode = 1; // 0=windowed, 1=borderless, 2=fullscreen (both 1 & 2 fill the entire monitor seamlessly)
+    int width = 0;
+    int height = 0;
+    bool loaded = false;
+};
+
+FourMDisplayConfig ReadFourMDisplayConfig() {
+    FourMDisplayConfig cfg{};
+    // 1) Primary source of truth: fourm_display.json written by FourMLauncher
+    {
+        std::ifstream jf("fourm_display.json");
+        if (jf.is_open()) {
+            std::string body((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+            if (body.find("\"windowed\"") != std::string::npos) cfg.mode = 0;
+            else if (body.find("\"borderless\"") != std::string::npos) cfg.mode = 1;
+            else if (body.find("\"fullscreen\"") != std::string::npos) cfg.mode = 2;
+            auto parseInt = [&](const char* key) -> int {
+                auto p = body.find(key);
+                if (p == std::string::npos) return 0;
+                p = body.find(':', p);
+                if (p == std::string::npos) return 0;
+                return std::atoi(body.c_str() + p + 1);
+            };
+            cfg.width = parseInt("\"width\"");
+            cfg.height = parseInt("\"height\"");
+            cfg.loaded = true;
+            return cfg;
+        }
+    }
+    // 2) Fallback: commandline.txt
+    std::ifstream cf("commandline.txt");
+    bool wantFull = false, wantBorderless = false, wantWindowed = false;
+    std::string tok;
+    while (cf >> tok) {
+        for (char& c : tok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (tok == "-fullscreen") wantFull = true;
+        else if (tok == "-borderless") wantBorderless = true;
+        else if (tok == "-windowed") wantWindowed = true;
+        else if (tok == "-width") { int v = 0; if (cf >> v) cfg.width = v; }
+        else if (tok == "-height") { int v = 0; if (cf >> v) cfg.height = v; }
+    }
+    if (wantFull) cfg.mode = 2;
+    else if (wantBorderless) cfg.mode = 1;
+    else if (wantWindowed) cfg.mode = 0;
+    else cfg.mode = 1;
+    cfg.loaded = true;
+    return cfg;
+}
+
+void ApplyDisplayModeToWindow(HWND hwnd, const FourMDisplayConfig& cfg) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    HWND topWnd = (root && IsWindow(root)) ? root : hwnd;
+    if (GetParent(topWnd) != nullptr) return;
+
+    HMONITOR mon = MonitorFromWindow(topWnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+
+    if (cfg.mode == 1 || cfg.mode == 2) {
+        // True full-monitor borderless/stretched fullscreen (zero title bar, instant Alt-Tab, works at ANY reduced resolution!)
+        LONG st = GetWindowLongW(topWnd, GWL_STYLE);
+        LONG targetSt = (st & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER))
+                        | WS_POPUP | WS_VISIBLE;
+        if (st != targetSt) SetWindowLongW(topWnd, GWL_STYLE, targetSt);
+        LONG ex = GetWindowLongW(topWnd, GWL_EXSTYLE);
+        LONG targetEx = ex & ~(WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        if (ex != targetEx) SetWindowLongW(topWnd, GWL_EXSTYLE, targetEx);
+        int mw = mi.rcMonitor.right - mi.rcMonitor.left;
+        int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        SetWindowPos(topWnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mw, mh,
+                     SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    } else {
+        // Clean windowed mode with exact requested client resolution centered in work area
+        LONG st = GetWindowLongW(topWnd, GWL_STYLE);
+        LONG targetSt = (st & ~WS_POPUP) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        if (st != targetSt) SetWindowLongW(topWnd, GWL_STYLE, targetSt);
+        int cw = (cfg.width >= 640) ? cfg.width : 1280;
+        int ch = (cfg.height >= 480) ? cfg.height : 720;
+        RECT rc{0, 0, cw, ch};
+        AdjustWindowRectEx(&rc, static_cast<DWORD>(targetSt), FALSE, static_cast<DWORD>(GetWindowLongW(topWnd, GWL_EXSTYLE)));
+        int ww = rc.right - rc.left;
+        int wh = rc.bottom - rc.top;
+        int wx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - ww) / 2;
+        int wy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - wh) / 2;
+        SetWindowPos(topWnd, HWND_TOP, wx, wy, ww, wh,
+                     SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
 void ApplyFourMWindowBranding(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (g_brandedHwnd.load() == hwnd) return;
@@ -300,31 +392,7 @@ void ApplyFourMWindowBranding(HWND hwnd) {
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (root && root != hwnd) brandOne(root);
 
-    // Prevent GTA IV's white Win32 title bar strip from flashing in fullscreen/borderless mode.
-    HWND topWnd = (root && IsWindow(root)) ? root : hwnd;
-    if (GetParent(topWnd) == nullptr) {
-        std::ifstream cf("commandline.txt");
-        bool wantFull = false, wantBorderless = false, wantWindowed = false;
-        std::string tok;
-        while (cf >> tok) {
-            for (char& c : tok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (tok == "-fullscreen") wantFull = true;
-            else if (tok == "-borderless") wantBorderless = true;
-            else if (tok == "-windowed") wantWindowed = true;
-        }
-        if (wantFull || wantBorderless || !wantWindowed) {
-            LONG st = GetWindowLongW(topWnd, GWL_STYLE);
-            LONG targetSt = (st & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER))
-                            | WS_POPUP | WS_VISIBLE;
-            if (st != targetSt) SetWindowLongW(topWnd, GWL_STYLE, targetSt);
-            LONG ex = GetWindowLongW(topWnd, GWL_EXSTYLE);
-            LONG targetEx = ex & ~(WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
-            if (ex != targetEx) SetWindowLongW(topWnd, GWL_EXSTYLE, targetEx);
-            int sw = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
-            int sh = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
-            SetWindowPos(topWnd, HWND_TOP, 0, 0, sw, sh, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        }
-    }
+    ApplyDisplayModeToWindow(hwnd, ReadFourMDisplayConfig());
     g_brandedHwnd.store(hwnd);
 }
 
@@ -532,7 +600,22 @@ HRESULT WINAPI Hooked_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
         std::lock_guard<std::mutex> lock(g_d3dMutex);
         g_adapter->OnDeviceLost();
     }
-    return g_origReset(dev, pp);
+    FourMDisplayConfig cfg = ReadFourMDisplayConfig();
+    if (pp) {
+        if (cfg.width >= 640 && cfg.height >= 480) {
+            pp->BackBufferWidth = static_cast<UINT>(cfg.width);
+            pp->BackBufferHeight = static_cast<UINT>(cfg.height);
+        }
+        // Keep D3D9 in windowed swap-chain mode and stretch via WS_POPUP in fullscreen/borderless
+        // for instant Alt-Tab, zero exclusive-mode crashes, and true fullscreen at reduced resolutions.
+        pp->Windowed = TRUE;
+        pp->FullScreen_RefreshRateInHz = 0;
+    }
+    HRESULT hr = g_origReset(dev, pp);
+    if (SUCCEEDED(hr) && g_gameHwnd && IsWindow(g_gameHwnd)) {
+        ApplyDisplayModeToWindow(g_gameHwnd, cfg);
+    }
+    return hr;
 }
 
 int __cdecl Hooked_ScriptProcess() {
@@ -5744,6 +5827,20 @@ bool GTAIVAdapter::PollGameWindow() {
         }
     } else if (g_brandedHwnd.load() != g_gameHwnd) {
         ApplyFourMWindowBranding(g_gameHwnd);
+    } else {
+        static uint64_t s_nextDispCheckMs = 0;
+        static int s_lastMode = -1, s_lastW = -1, s_lastH = -1;
+        uint64_t nowMs = GetTickCount64();
+        if (nowMs >= s_nextDispCheckMs) {
+            s_nextDispCheckMs = nowMs + 1000;
+            FourMDisplayConfig cfg = ReadFourMDisplayConfig();
+            if (cfg.mode != s_lastMode || cfg.width != s_lastW || cfg.height != s_lastH) {
+                s_lastMode = cfg.mode;
+                s_lastW = cfg.width;
+                s_lastH = cfg.height;
+                ApplyDisplayModeToWindow(g_gameHwnd, cfg);
+            }
+        }
     }
     return g_gameHwnd != nullptr;
 }

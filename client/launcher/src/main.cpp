@@ -306,28 +306,38 @@ void WriteGtaCommandlineFile(const std::string& gtaPath, int width, int height,
                              const std::string& displayMode,
                              const std::vector<std::string>& flags, const std::string& custom) {
     if (gtaPath.empty() || !fs::exists(gtaPath)) return;
+    // 1) Write clean non-conflicting commandline.txt for GTA IV startup
     std::ofstream cf((fs::path(gtaPath) / "commandline.txt").string(), std::ios::trunc);
-    if (!cf.is_open()) return;
-    if (width >= 640 && height >= 480) {
-        cf << "-width " << width << "\n-height " << height << "\n";
-    }
-    if (displayMode == "fullscreen") {
-        cf << "-fullscreen\n";
-    } else if (displayMode == "borderless") {
-        cf << "-windowed\n-borderless\n";
-    } else {
-        cf << "-windowed\n";
-    }
-    for (const auto& fl : flags) {
-        if (fl.empty() || fl.rfind("-width", 0) == 0 || fl.rfind("-height", 0) == 0 ||
-            fl == "-fullscreen" || fl == "-windowed" || fl == "-borderless") {
-            continue;
+    if (cf.is_open()) {
+        if (width >= 640 && height >= 480) {
+            cf << "-width " << width << "\n-height " << height << "\n";
         }
-        cf << fl << "\n";
+        // Always launch D3D9 in windowed mode; FourMClient.dll stretches WS_POPUP to full monitor
+        // for fullscreen & borderless (works at any reduced resolution with zero crashes/Alt-Tab bugs).
+        if (displayMode == "borderless" || displayMode == "fullscreen") {
+            cf << "-windowed\n-borderless\n";
+        } else {
+            cf << "-windowed\n";
+        }
+        for (const auto& fl : flags) {
+            if (fl.empty() || fl.rfind("-width", 0) == 0 || fl.rfind("-height", 0) == 0 ||
+                fl == "-fullscreen" || fl == "-windowed" || fl == "-borderless") {
+                continue;
+            }
+            cf << fl << "\n";
+        }
+        if (!custom.empty()) {
+            cf << custom << "\n";
+        }
     }
-    if (!custom.empty()) {
-        cf << custom << "\n";
-    }
+    // 2) Single source of truth read directly by FourMClient.dll (Hooked_Reset + ApplyDisplayModeToWindow)
+    nlohmann::json dj = {
+        {"displayMode", displayMode},
+        {"width", width >= 640 ? width : 1280},
+        {"height", height >= 480 ? height : 720}
+    };
+    std::ofstream df((fs::path(gtaPath) / "fourm_display.json").string(), std::ios::trunc);
+    if (df.is_open()) df << dj.dump(2);
 }
 
 nlohmann::json CollectCrashReports(const std::string& gtaPath, const std::string& gtaVersion) {
@@ -1057,17 +1067,20 @@ LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     std::lock_guard<std::mutex> lk(g_rt->stateMutex);
                     mode = g_rt->cfg.displayMode;
                 }
-                if (mode == "fullscreen") {
+                if (mode == "fullscreen" || mode == "borderless") {
+                    // Never trap GTA IV in a SetParent child window when fullscreen or borderless is selected;
+                    // FourMClient.dll owns exact full-monitor WS_POPUP sizing via fourm_display.json + Hooked_Reset.
                     g_rt->gtaHwnd = gta;
                     g_rt->wantEmbed.store(false);
+                    g_rt->gtaEmbedded.store(false);
                     int sw = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
                     int sh = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
+                    if (GetParent(gta) != nullptr) SetParent(gta, nullptr);
                     SetWindowLongW(gta, GWL_STYLE, WS_POPUP | WS_VISIBLE);
                     SetWindowPos(gta, HWND_TOP, 0, 0, sw, sh, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
-                    ShowWindowAsync(gta, SW_SHOWMAXIMIZED);
                     SetForegroundWindow(gta);
                     ShowWindow(hwnd, SW_MINIMIZE);
-                    g_rt->AppendLog("Fullscreen display mode active (" + std::to_string(sw) + "x" + std::to_string(sh) + ")");
+                    g_rt->AppendLog("Applied " + mode + " display mode (" + std::to_string(sw) + "x" + std::to_string(sh) + ")");
                     return;
                 }
                 RECT rc{};
