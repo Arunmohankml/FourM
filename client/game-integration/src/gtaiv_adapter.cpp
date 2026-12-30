@@ -5838,13 +5838,8 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             return true;
         }
     }
-    if (scriptControlLocked_.load() && !consoleOpen_ && !nuiMouseActive_ && !scriptMenuActive_) {
-        if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR) {
-            if (wParam != VK_ESCAPE && wParam != VK_F8 && wParam != VK_F9 && wParam != VK_TAB) {
-                return true;
-            }
-        }
-    }
+    // Native SET_PLAYER_CONTROL(player, false) disables gameplay controls inside GTA IV
+    // without blocking HTML/WebView2 typing (login, chat), ESC, F8, F9, or F12.
     if (msg == WM_KEYDOWN) {
         if (wParam == VK_F10) {
             menuOpen_ = !menuOpen_;
