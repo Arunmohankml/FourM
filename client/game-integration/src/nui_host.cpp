@@ -965,6 +965,52 @@ private:
     Fn fn_;
 };
 
+struct ICoreWebView2PermissionRequestedEventArgs : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE get_Uri(LPWSTR* uri) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_PermissionKind(int* permissionKind) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsUserInitiated(BOOL* isUserInitiated) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_State(int* state) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_State(int state) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeferral(IUnknown** deferral) = 0;
+};
+
+struct ICoreWebView2PermissionRequestedEventHandler : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2PermissionRequestedEventArgs* args) = 0;
+};
+
+class PermissionHandler final : public ICoreWebView2PermissionRequestedEventHandler {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
+        *ppv = static_cast<ICoreWebView2PermissionRequestedEventHandler*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (!r) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) override {
+        if (!args) return S_OK;
+        int kind = 0;
+        if (SUCCEEDED(args->get_PermissionKind(&kind)) && kind == 1 /* MICROPHONE */) {
+            LPWSTR uriW = nullptr;
+            if (SUCCEEDED(args->get_Uri(&uriW)) && uriW) {
+                std::wstring u(uriW);
+                CoTaskMemFree(uriW);
+                if (u.rfind(L"http://127.0.0.1:", 0) == 0 || u.rfind(L"http://localhost:", 0) == 0) {
+                    args->put_State(1 /* ALLOW */);
+                    GTAIVAdapter::Log("[NUI] Auto-allowed microphone permission for local NUI origin");
+                }
+            }
+        }
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+};
+
 template <typename Fn>
 class MsgHandler final : public ICoreWebView2WebMessageReceivedEventHandler {
 public:
@@ -1453,6 +1499,11 @@ bool NuiHost::Init(HWND gameHwnd, CallbackHandler onCallback, FrameLoadedHandler
                     });
                     impl_->webview->add_WebMessageReceived(msgHandler, &tok);
                     msgHandler->Release();
+
+                    auto* permHandler = new PermissionHandler();
+                    EventRegistrationToken permTok{};
+                    impl_->webview->add_PermissionRequested(permHandler, &permTok);
+                    permHandler->Release();
 
                     std::string hostUrl = "http://127.0.0.1:" + std::to_string(impl_->httpPort) + "/host.html";
                     impl_->webview->Navigate(Utf8ToWide(hostUrl).c_str());
