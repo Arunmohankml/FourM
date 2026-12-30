@@ -221,9 +221,13 @@ html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
     overflow: hidden; background: transparent !important;
     cursor: default;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+    outline: none !important;
 }
+::selection { background: transparent !important; }
 body.fourm-modal-active {
-    background: rgba(0, 0, 0, 0.01) !important;
+    background: transparent !important;
     pointer-events: auto !important;
 }
 iframe {
@@ -232,6 +236,9 @@ iframe {
     pointer-events: none;
     display: none;
     z-index: 1;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+    outline: none !important;
 }
 #fourm-cursor {
     display: none !important;
@@ -314,9 +321,18 @@ window.__fourmSetFrameMode = function(name) {
 window.__fourmFocusFrame = function(name) {
     var f = window.__fourmFrames[name];
     if (!window.__fourmHasKeyboard || !f || !window.__fourmFrameLoaded[name]) return;
-    try { f.focus(); if (f.contentWindow) f.contentWindow.focus(); } catch (e) {}
+    try { if (window.getSelection) window.getSelection().removeAllRanges(); } catch (e) {}
+    try {
+        f.focus();
+        if (f.contentWindow) f.contentWindow.focus();
+        if (f.contentDocument) {
+            var inp = f.contentDocument.querySelector('input:not([type="hidden"]):not([disabled]), textarea:not([disabled])');
+            if (inp && inp.offsetParent !== null) inp.focus();
+        }
+    } catch (e) {}
 };
 window.__fourmSetFocus = function(owner, focused, keyboard, cursor) {
+    try { if (window.getSelection) window.getSelection().removeAllRanges(); } catch (e) {}
     var previous = window.__fourmFocusOwner;
     var next = focused ? (owner || '') : '';
     keyboard = !!next && !!keyboard;

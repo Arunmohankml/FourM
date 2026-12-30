@@ -48,9 +48,7 @@
         if (hideTimer) clearTimeout(hideTimer);
         if (inputShown) return;
         hideTimer = setTimeout(function () {
-            if (!inputShown) {
-                chatEl.style.opacity = '0.18';
-            }
+            if (!inputShown) chatEl.style.opacity = '0.18';
         }, 9000);
     }
 
@@ -115,17 +113,8 @@
         }
     });
 
-    function appendMessage(name, color, message) {
-        if (message === undefined || message === null) return;
+    function appendLineHtml(html) {
         const li = document.createElement('li');
-        let html = '';
-        if (name && String(name).length > 0) {
-            const c = Array.isArray(color) && color.length === 3 ? color : [245, 166, 35];
-            html += '<strong style="color: rgb(' + (parseInt(c[0], 10) || 255) + ', ' +
-                (parseInt(c[1], 10) || 255) + ', ' + (parseInt(c[2], 10) || 255) + ')">' +
-                escapeHtml(name) + ': </strong>';
-        }
-        html += colorize(message);
         li.innerHTML = html;
         listEl.appendChild(li);
         while (listEl.children.length > MAX_MESSAGES) {
@@ -148,12 +137,33 @@
             inputWrap.style.display = 'flex';
             inputEl.value = item.prefill || '';
             setTimeout(function () { inputEl.focus(); }, 10);
+            requestAnimationFrame(function () { inputEl.focus(); });
             return;
         }
         if (item.meta === 'closeChatBox') {
-            closeInput(false);
+            inputShown = false;
+            chatEl.classList.remove('chat-active');
+            inputWrap.style.display = 'none';
+            inputEl.value = '';
+            inputEl.blur();
+            scheduleFade();
             return;
         }
-        appendMessage(item.name || '', item.color, item.message);
+        if (item.type === 'chat:addMessage' && Array.isArray(item.args)) {
+            let text = item.args.map(a => colorize(a)).join(': ');
+            appendLineHtml(text);
+            return;
+        }
+        if (item.message !== undefined && item.message !== null) {
+            let html = '';
+            if (item.name && String(item.name).length > 0) {
+                const c = Array.isArray(item.color) && item.color.length >= 3 ? item.color : [245, 166, 35];
+                html += '<strong style="color: rgb(' + (parseInt(c[0], 10) || 255) + ', ' +
+                    (parseInt(c[1], 10) || 255) + ', ' + (parseInt(c[2], 10) || 255) + ')">' +
+                    escapeHtml(item.name) + ': </strong>';
+            }
+            html += colorize(item.message);
+            appendLineHtml(html);
+        }
     });
 })();
