@@ -1,12 +1,47 @@
 local optiTimerCar = 1000;
 
 local admin = 0
+local function refreshAdminPlayers()
+    local users = GetPlayers()
+    for k in pairs(config.playersList) do
+        config.playersList[k] = nil
+    end
+    for _, i in ipairs(users) do
+        table.insert(config.playersList, {name = GetPlayerName(i), serverID = GetPlayerServerId(i), targetIndex = i})
+    end
+end
+local function toggleAdminMenu()
+    if admin ~= 1 then
+        TriggerServerEvent('trainer:requestAccess')
+        return
+    end
+    Menu.isOpen = not Menu.isOpen
+    if Menu.isOpen then
+        refreshAdminPlayers()
+        PlaySoundFrontend(-1, "FRONTEND_MENU_TOGGLE_ON")
+    else
+        SetPlayerControl(GetPlayerId(), true)
+        PlaySoundFrontend(-1, "FRONTEND_MENU_TOGGLE_OFF")
+    end
+end
 RegisterNetEvent('updAdmin')
 AddEventHandler('updAdmin', function(padmin)
-	admin = tonumber(padmin)
+    admin = tonumber(padmin) or 0
+end)
+RegisterNetEvent('admin:toggleMenu')
+AddEventHandler('admin:toggleMenu', function()
+    toggleAdminMenu()
+end)
+AddEventHandler('playerSpawned', function()
+    TriggerServerEvent('trainer:requestAccess')
 end)
 Citizen.CreateThread(function()
-    TriggerServerEvent('trainer:requestAccess')
+    local attempts = 0
+    while admin ~= 1 and attempts < 20 do
+        TriggerServerEvent('trainer:requestAccess')
+        attempts = attempts + 1
+        Citizen.Wait(1500)
+    end
 end)
 
 Citizen.CreateThread(function()
@@ -17,28 +52,9 @@ Citizen.CreateThread(function()
             config.localPlayer = GetPlayerChar(-1);
             config.player.getActualCar = GetCarCharIsUsing(config.localPlayer);
     
-            -- Open / close the menu :
-            
-            if IsGameKeyboardKeyJustPressed(88) or IsButtonJustPressed(0, 13) then --> M / Back
-    
-                Menu.isOpen = not Menu.isOpen
-    
-                if Menu.isOpen then
-                    local users = GetPlayers(); --> Get all users connected.
-    
-                    for k in pairs(config.playersList) do --> Clear users.
-                        config.playersList[k] = nil
-                    end
-    
-                    for _, i in ipairs(users) do --> Add users information into the new object key value.
-                        table.insert(config.playersList, {name = GetPlayerName(i), serverID = GetPlayerServerId(i), targetIndex = i})
-                    end
-    
-                    PlaySoundFrontend(-1, "FRONTEND_MENU_TOGGLE_ON");
-                else
-                    SetPlayerControl(GetPlayerId(), true);
-                    PlaySoundFrontend(-1, "FRONTEND_MENU_TOGGLE_OFF");
-                end
+            -- Open / close the menu (F12 = DIK 88):
+            if IsGameKeyboardKeyJustPressed(88) or IsButtonJustPressed(0, 13) then
+                toggleAdminMenu()
             end
     
             if Menu.isOpen then --> load features.

@@ -1,8 +1,12 @@
 fx_version 'fourm-v1'
 game 'gta4'
-author 'FOURM'
-description 'Default Liberty City Freeroam gamemode'
+author 'FOURM / CitizenIV'
+description 'Full CitizenIV Freeroam gamemode with all chat commands (Lua 5.4)'
 
-dependency 'chat'
-server_script 'server.lua'
+dependencies {
+    'spawnmanager',
+    'mapmanager'
+}
+
 client_script 'client.lua'
+server_script 'server.lua'

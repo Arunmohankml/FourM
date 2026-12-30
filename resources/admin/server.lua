@@ -36,6 +36,16 @@ RegisterNetEvent("trainer:requestAccess")
 AddEventHandler("trainer:requestAccess",function()
     TriggerClientEvent("updAdmin",source,trainerAllowed(source) and 1 or 0)
 end)
+local function openAdminMenu(src)
+    if trainerAllowed(src) then
+        TriggerClientEvent("updAdmin", src, 1)
+        TriggerClientEvent("admin:toggleMenu", src)
+    else
+        TriggerClientEvent("chatMessage", src, "System", {255, 85, 85}, "^1Admin access required (add_admin in server.cfg).")
+    end
+end
+RegisterCommand("menu", openAdminMenu)
+RegisterCommand("adminmenu", openAdminMenu)
 RegisterNetEvent("sv_changeWeathers")
 AddEventHandler("sv_changeWeathers",function(weather)
     if trainerAllowed(source) and type(weather)=="number" and weather%1==0 and weather>=0 and weather<=10 then
