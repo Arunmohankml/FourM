@@ -2,6 +2,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shlobj.h>
+#pragma comment(lib, "shell32.lib")
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <objbase.h>
@@ -277,7 +279,89 @@ struct LauncherConfig {
     int lastGtaHeight = 0;
     int lastGtaX = -1;
     int lastGtaY = -1;
+    bool discordRpc = true;
+    bool discordShowChar = true;
+    bool crashUploadConsent = false;
+    std::vector<std::string> commandlineFlags = {"-norestrictions", "-nomemrestrict", "-availablevidmem 4096", "-windowed", "-borderless"};
+    std::string commandlineCustom;
 };
+
+std::string BrowseForGtaFolder() {
+    char buf[MAX_PATH] = {};
+    BROWSEINFOA bi{};
+    bi.lpszTitle = "Select your GTA IV folder (containing GTAIV.exe)";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
+    if (!pidl) return {};
+    if (SHGetPathFromIDListA(pidl, buf)) {
+        CoTaskMemFree(pidl);
+        return std::string(buf);
+    }
+    CoTaskMemFree(pidl);
+    return {};
+}
+
+void WriteGtaCommandlineFile(const std::string& gtaPath, int width, int height,
+                             const std::vector<std::string>& flags, const std::string& custom) {
+    if (gtaPath.empty() || !fs::exists(gtaPath)) return;
+    std::ofstream cf((fs::path(gtaPath) / "commandline.txt").string(), std::ios::trunc);
+    if (!cf.is_open()) return;
+    if (width >= 640 && height >= 480) {
+        cf << "-width " << width << "\n-height " << height << "\n";
+    }
+    for (const auto& fl : flags) {
+        if (!fl.empty() && fl.rfind("-width", 0) != 0 && fl.rfind("-height", 0) != 0) {
+            cf << fl << "\n";
+        }
+    }
+    if (!custom.empty()) {
+        cf << custom << "\n";
+    }
+}
+
+nlohmann::json CollectCrashReports(const std::string& gtaPath, const std::string& gtaVersion) {
+    nlohmann::json out = nlohmann::json::object();
+    out["gtaVersion"] = gtaVersion;
+    out["clientBuild"] = "FourM 2026.12";
+    out["dumps"] = nlohmann::json::array();
+    out["hasCrash"] = false;
+    out["crashSummary"] = "";
+    out["problemResource"] = "";
+    out["logTail"] = "";
+    if (gtaPath.empty() || !fs::exists(gtaPath)) return out;
+
+    fs::path dir(gtaPath);
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        std::string fn = entry.path().filename().string();
+        if (fn.rfind("fourm_crash_", 0) == 0 && entry.path().extension() == ".dmp") {
+            out["dumps"].push_back({{"name", fn}, {"size", static_cast<uint64_t>(entry.file_size(ec))}});
+            out["hasCrash"] = true;
+        }
+    }
+    fs::path crashTxt = dir / "FourM_Crash.txt";
+    if (fs::exists(crashTxt)) {
+        std::ifstream f(crashTxt);
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        out["hasCrash"] = true;
+        if (content.size() > 2000) content = content.substr(content.size() - 2000);
+        out["crashSummary"] = content;
+        auto rPos = content.find("resource=");
+        if (rPos != std::string::npos) {
+            size_t rEnd = content.find_first_of(" \r\n", rPos + 9);
+            out["problemResource"] = content.substr(rPos + 9, rEnd == std::string::npos ? 64 : (rEnd - rPos - 9));
+        }
+    }
+    fs::path clientLog = dir / "fourm_client.log";
+    if (fs::exists(clientLog)) {
+        std::ifstream f(clientLog);
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (content.size() > 2500) content = content.substr(content.size() - 2500);
+        out["logTail"] = content;
+    }
+    return out;
+}
 
 struct GtaInstallInfo {
     bool found = false;
@@ -403,6 +487,13 @@ void LoadConfig(const std::string& path, LauncherConfig& cfg) {
         cfg.lastGtaHeight = j.value("lastGtaHeight", cfg.lastGtaHeight);
         cfg.lastGtaX = j.value("lastGtaX", cfg.lastGtaX);
         cfg.lastGtaY = j.value("lastGtaY", cfg.lastGtaY);
+        cfg.discordRpc = j.value("discordRpc", cfg.discordRpc);
+        cfg.discordShowChar = j.value("discordShowChar", cfg.discordShowChar);
+        cfg.crashUploadConsent = j.value("crashUploadConsent", cfg.crashUploadConsent);
+        cfg.commandlineCustom = j.value("commandlineCustom", cfg.commandlineCustom);
+        if (j.contains("commandlineFlags") && j["commandlineFlags"].is_array()) {
+            cfg.commandlineFlags = j["commandlineFlags"].get<std::vector<std::string>>();
+        }
         if (j.contains("favorites") && j["favorites"].is_array()) {
             cfg.favorites = j["favorites"].get<std::vector<std::string>>();
         }
@@ -419,6 +510,11 @@ void SaveConfig(const std::string& path, const LauncherConfig& cfg) {
     j["discoveryUrl"] = cfg.discoveryUrl;
     j["favorites"] = cfg.favorites;
     j["recents"] = cfg.recents;
+    j["discordRpc"] = cfg.discordRpc;
+    j["discordShowChar"] = cfg.discordShowChar;
+    j["crashUploadConsent"] = cfg.crashUploadConsent;
+    j["commandlineFlags"] = cfg.commandlineFlags;
+    j["commandlineCustom"] = cfg.commandlineCustom;
     if (cfg.lastGtaWidth > 0 && cfg.lastGtaHeight > 0) {
         j["lastGtaWidth"] = cfg.lastGtaWidth;
         j["lastGtaHeight"] = cfg.lastGtaHeight;
@@ -1436,6 +1532,13 @@ int main(int argc, char** argv) {
                 j["gtaEmbedded"] = rt.gtaEmbedded.load();
                 j["favorites"] = rt.cfg.favorites;
                 j["recents"] = rt.cfg.recents;
+                j["width"] = rt.cfg.lastGtaWidth > 0 ? rt.cfg.lastGtaWidth : 1280;
+                j["height"] = rt.cfg.lastGtaHeight > 0 ? rt.cfg.lastGtaHeight : 720;
+                j["discordRpc"] = rt.cfg.discordRpc;
+                j["discordShowChar"] = rt.cfg.discordShowChar;
+                j["crashUploadConsent"] = rt.cfg.crashUploadConsent;
+                j["commandlineFlags"] = rt.cfg.commandlineFlags;
+                j["commandlineCustom"] = rt.cfg.commandlineCustom;
                 j["logs"] = rt.logs;
                 j["clientDllFound"] = fs::exists(exeDir / "FourMClient.dll") || fs::exists(exeDir / "../x86/FourMClient.dll");
                 j["serverExeFound"] = fs::exists(exeDir / "FourMServer.exe");
@@ -1471,18 +1574,63 @@ int main(int argc, char** argv) {
                 try {
                     auto j = nlohmann::json::parse(body);
                     std::string newNick;
+                    bool restartRequired = false;
                     {
                         std::lock_guard<std::mutex> lk(rt.stateMutex);
                         if (j.contains("nickname")) rt.cfg.nickname = j["nickname"].get<std::string>();
-                        if (j.contains("gtaPath")) rt.cfg.gtaPath = j["gtaPath"].get<std::string>();
+                        if (j.contains("gtaPath")) {
+                            std::string gp = j["gtaPath"].get<std::string>();
+                            if (gp != rt.cfg.gtaPath) restartRequired = true;
+                            rt.cfg.gtaPath = gp;
+                        }
+                        if (j.contains("width") && j.contains("height")) {
+                            int nw = j["width"].get<int>();
+                            int nh = j["height"].get<int>();
+                            if (nw >= 640 && nh >= 480) {
+                                if (nw != rt.cfg.lastGtaWidth || nh != rt.cfg.lastGtaHeight) restartRequired = true;
+                                rt.cfg.lastGtaWidth = nw;
+                                rt.cfg.lastGtaHeight = nh;
+                            }
+                        }
+                        if (j.contains("commandlineFlags") && j["commandlineFlags"].is_array()) {
+                            auto nf = j["commandlineFlags"].get<std::vector<std::string>>();
+                            if (nf != rt.cfg.commandlineFlags) restartRequired = true;
+                            rt.cfg.commandlineFlags = nf;
+                        }
+                        if (j.contains("commandlineCustom")) {
+                            std::string nc = j["commandlineCustom"].get<std::string>();
+                            if (nc != rt.cfg.commandlineCustom) restartRequired = true;
+                            rt.cfg.commandlineCustom = nc;
+                        }
+                        if (j.contains("discordRpc")) rt.cfg.discordRpc = j["discordRpc"].get<bool>();
+                        if (j.contains("discordShowChar")) rt.cfg.discordShowChar = j["discordShowChar"].get<bool>();
+                        if (j.contains("crashUploadConsent")) rt.cfg.crashUploadConsent = j["crashUploadConsent"].get<bool>();
+                        auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
+                        if (restartRequired && gta.found) {
+                            WriteGtaCommandlineFile(gta.path, rt.cfg.lastGtaWidth, rt.cfg.lastGtaHeight,
+                                                    rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
+                        }
                         SaveConfig(cfgPath, rt.cfg);
                         newNick = rt.cfg.nickname;
                     }
-                    rt.AppendLog("Saved settings (nickname=" + newNick + ")");
-                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                    rt.AppendLog("Saved settings (nickname=" + newNick + (restartRequired ? ", restart recommended" : "") + ")");
+                    nlohmann::json resp = {{"ok", true}, {"restartRequired", restartRequired && rt.IsTrackedGtaAlive()}};
+                    SendHttpResponse(c, "200 OK", "application/json", resp.dump());
                 } catch (...) {
                     SendHttpResponse(c, "400 Bad Request", "application/json", "{\"error\":\"invalid_json\"}");
                 }
+            } else if (path == "/api/browse-gta" && method == "POST") {
+                std::string picked = BrowseForGtaFolder();
+                nlohmann::json resp = {{"ok", !picked.empty()}, {"path", picked}};
+                SendHttpResponse(c, "200 OK", "application/json", resp.dump());
+            } else if (path == "/api/crash-reports" && method == "GET") {
+                GtaInstallInfo gta;
+                {
+                    std::lock_guard<std::mutex> lk(rt.stateMutex);
+                    gta = AutoDetectGtaIV(rt.cfg.gtaPath);
+                }
+                auto report = CollectCrashReports(gta.path, gta.version);
+                SendHttpResponse(c, "200 OK", "application/json", report.dump());
             } else if (path == "/api/favorites" && method == "POST") {
                 try {
                     auto j = nlohmann::json::parse(body);

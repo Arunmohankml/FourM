@@ -137,7 +137,51 @@
                 <label>Multiplayer Nickname</label>
                 <input type="text" id="settingNickname" placeholder="Your Nickname">
                 <label>GTA IV Installation Directory (containing GTAIV.exe)</label>
-                <input type="text" id="settingGtaPath" placeholder="C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto IV\GTAIV">
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <input type="text" id="settingGtaPath" style="flex:1;" placeholder="C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto IV\GTAIV">
+                    <button class="btn-secondary" id="btnBrowseGta">Browse...</button>
+                </div>
+
+                <label style="margin-top:14px;display:block;">Display Resolution (applied before game start)</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                    <select id="settingResPreset" style="flex:1;min-width:170px;">
+                        <option value="1280x720">1280 x 720 (HD)</option>
+                        <option value="1366x768">1366 x 768</option>
+                        <option value="1600x900">1600 x 900</option>
+                        <option value="1920x1080">1920 x 1080 (Full HD)</option>
+                        <option value="2560x1440">2560 x 1440 (2K)</option>
+                        <option value="3840x2160">3840 x 2160 (4K)</option>
+                        <option value="custom">Custom</option>
+                    </select>
+                    <input type="number" id="settingWidth" placeholder="Width" min="640" max="7680" style="width:96px;">
+                    <span>&times;</span>
+                    <input type="number" id="settingHeight" placeholder="Height" min="480" max="4320" style="width:96px;">
+                </div>
+
+                <label style="margin-top:14px;display:block;">GTA IV Commandline Toggles (written to commandline.txt)</label>
+                <div id="cmdToggleGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px 12px;margin:8px 0;">
+                    <label><input type="checkbox" class="cmd-chk" value="-norestrictions"> -norestrictions</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-nomemrestrict"> -nomemrestrict</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-availablevidmem 4096"> -availablevidmem 4096</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-windowed"> -windowed</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-borderless"> -borderless</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-fullscreen"> -fullscreen</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-novblank"> -novblank (disable vsync)</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-noswapdelay"> -noswapdelay</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-frameLimit 0"> -frameLimit 0</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-noprecache"> -noprecache</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-notimefix"> -notimefix</label>
+                    <label><input type="checkbox" class="cmd-chk" value="-safemode"> -safemode</label>
+                </div>
+                <input type="text" id="settingCmdCustom" placeholder="Extra custom commandline args (optional)">
+
+                <label style="margin-top:14px;display:block;">Integrations &amp; Diagnostics</label>
+                <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px 12px;margin:8px 0;">
+                    <label><input type="checkbox" id="chkDiscordRpc"> Enable Discord Rich Presence</label>
+                    <label><input type="checkbox" id="chkDiscordChar"> Show character name on Discord</label>
+                    <label><input type="checkbox" id="chkCrashConsent"> Allow crash report upload (opt-in)</label>
+                </div>
+
                 <div class="btn-row">
                     <button class="btn-primary" id="btnSaveSettings">Save &amp; Validate</button>
                 </div>
@@ -150,6 +194,15 @@
                 <h3>Diagnostics &amp; Launcher Logs</h3>
                 <div id="diagGrid" class="diag-grid"></div>
                 <pre id="logOutput" class="log-box"></pre>
+            </div>
+            <div class="card" style="margin-top:14px;">
+                <h3>Automatic Crash Reporter</h3>
+                <div class="btn-row">
+                    <button class="btn-secondary" id="btnRefreshCrashes">Scan Crash Dumps</button>
+                    <button class="btn-primary" id="btnCopyCrashReport">Copy Diagnostic Report</button>
+                </div>
+                <div id="crashReportMeta" class="probe-box" style="margin-top:8px;">No crash scan run yet.</div>
+                <pre id="crashReportBody" class="log-box" style="max-height:220px;margin-top:8px;"></pre>
             </div>
         </section>
     </main>

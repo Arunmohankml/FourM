@@ -450,6 +450,9 @@ private:
     Vec3 lastExplosionPos_{};
     OverlayNetTelemetry netTelemetry_{};
     std::vector<std::string> resmonLines_;
+    std::vector<std::string> consoleHistory_;
+    int consoleHistoryIdx_ = -1;
+    std::string consoleFilter_;
 
     struct Dui3DDraw {
         uint32_t duiId = 0;

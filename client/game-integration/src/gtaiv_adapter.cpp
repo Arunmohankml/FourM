@@ -6,6 +6,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
 #include <mmsystem.h>
 #include <d3d9.h>
 #include <objidl.h>
@@ -5273,9 +5275,56 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     std::vector<std::string> menuItems;
     std::string chatInputCopy;
     std::string consoleInputCopy;
+    std::string consoleFilterCopy;
     OverlayNetTelemetry netCopy{};
     std::vector<std::string> resmonCopy;
     uint64_t nowMs = nowMsFast;
+
+    // Lightweight frame-time history & CPU/RAM/VRAM sampling for F9 Performance Overlay
+    static uint64_t s_lastPerfFrameMs = 0;
+    static float s_frameTimesMs[60] = {};
+    static int s_frameTimeHead = 0;
+    static uint64_t s_lastSysSampleMs = 0;
+    static float s_cpuPct = 0.0f;
+    static float s_ramMb = 0.0f;
+    static float s_vramFreeMb = 0.0f;
+    static float s_fpsLive = 0.0f;
+    static ULARGE_INTEGER s_prevSysTime{}, s_prevKernelTime{}, s_prevUserTime{};
+    if (s_lastPerfFrameMs != 0 && nowMs > s_lastPerfFrameMs) {
+        float dt = static_cast<float>(nowMs - s_lastPerfFrameMs);
+        if (dt > 0.0f && dt < 500.0f) {
+            s_frameTimesMs[s_frameTimeHead] = dt;
+            s_frameTimeHead = (s_frameTimeHead + 1) % 60;
+            s_fpsLive = (s_fpsLive <= 0.1f) ? (1000.0f / dt) : (s_fpsLive * 0.88f + (1000.0f / dt) * 0.12f);
+        }
+    }
+    s_lastPerfFrameMs = nowMs;
+    if (netgraphVisible && nowMs - s_lastSysSampleMs >= 500) {
+        s_lastSysSampleMs = nowMs;
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            s_ramMb = static_cast<float>(pmc.WorkingSetSize) / (1024.0f * 1024.0f);
+        }
+        if (dev) {
+            s_vramFreeMb = static_cast<float>(dev->GetAvailableTextureMem()) / (1024.0f * 1024.0f);
+        }
+        FILETIME ftNow{}, ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
+        GetSystemTimeAsFileTime(&ftNow);
+        if (GetProcessTimes(GetCurrentProcess(), &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+            ULARGE_INTEGER uNow{}, uK{}, uU{};
+            uNow.LowPart = ftNow.dwLowDateTime; uNow.HighPart = ftNow.dwHighDateTime;
+            uK.LowPart = ftKernel.dwLowDateTime; uK.HighPart = ftKernel.dwHighDateTime;
+            uU.LowPart = ftUser.dwLowDateTime; uU.HighPart = ftUser.dwHighDateTime;
+            if (s_prevSysTime.QuadPart != 0 && uNow.QuadPart > s_prevSysTime.QuadPart) {
+                double procDelta = static_cast<double>((uK.QuadPart - s_prevKernelTime.QuadPart) + (uU.QuadPart - s_prevUserTime.QuadPart));
+                double sysDelta = static_cast<double>(uNow.QuadPart - s_prevSysTime.QuadPart);
+                SYSTEM_INFO si{}; GetSystemInfo(&si);
+                double cores = si.dwNumberOfProcessors > 0 ? static_cast<double>(si.dwNumberOfProcessors) : 1.0;
+                s_cpuPct = static_cast<float>(std::clamp((procDelta / (sysDelta * cores)) * 100.0, 0.0, 100.0));
+            }
+            s_prevSysTime = uNow; s_prevKernelTime = uK; s_prevUserTime = uU;
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(uiMutex_);
@@ -5285,7 +5334,20 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
             menuHover=scriptMenuHover_; menuPage=scriptMenuPage_; menuPages=scriptMenuPages_;
         }
         if (showPlayerList_) playersCopy = playerList_;
-        if (consoleOpen_) consoleCopy = consoleLines_;
+        if (consoleOpen_) {
+            consoleFilterCopy = consoleFilter_;
+            if (consoleFilterCopy.empty()) {
+                consoleCopy = consoleLines_;
+            } else {
+                std::string needle = consoleFilterCopy;
+                for (char& ch : needle) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                for (const auto& line : consoleLines_) {
+                    std::string low = line;
+                    for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (low.find(needle) != std::string::npos) consoleCopy.push_back(line);
+                }
+            }
+        }
         if (netgraphVisible) {
             netCopy = netTelemetry_;
             resmonCopy = resmonLines_;
@@ -5300,13 +5362,15 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     static std::string lastSurface;
     std::string surfaceKey=std::to_string(menuCopy)+"|"+menuTitle+"|"+std::to_string(menuHover)+
         "|"+std::to_string(menuPage)+"|"+std::to_string(menuPages)+
-        "|"+std::to_string(consoleOpenCopy)+"|"+std::to_string(showListCopy)+"|"+consoleInputCopy+"|"+notif+
+        "|"+std::to_string(consoleOpenCopy)+"|"+std::to_string(showListCopy)+"|"+consoleInputCopy+"|"+consoleFilterCopy+"|"+notif+
         "|ng="+std::to_string(netgraphVisible);
     if (statsVisible) surfaceKey += statsLine;
     if (netgraphVisible) {
-        surfaceKey += "|" + std::to_string(netCopy.rttMs) + "|" + std::to_string(netCopy.txBytesPerSec) +
+        surfaceKey += "|" + std::to_string(static_cast<int>(s_fpsLive)) + "|" + std::to_string(static_cast<int>(s_cpuPct)) +
+                      "|" + std::to_string(static_cast<int>(s_ramMb)) + "|" + std::to_string(static_cast<int>(s_vramFreeMb)) +
+                      "|" + std::to_string(netCopy.rttMs) + "|" + std::to_string(netCopy.txBytesPerSec) +
                       "|" + std::to_string(netCopy.rxBytesPerSec) + "|" + std::to_string(netCopy.clones) +
-                      "|" + statsLine;
+                      "|" + std::to_string(s_frameTimeHead) + "|" + statsLine;
         for (const auto& rl : resmonCopy) surfaceKey += "|" + rl;
     }
     for(auto& s:menuItems) surfaceKey+="|"+s;
@@ -5335,13 +5399,33 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
 
     int y = 40;
     if (consoleOpenCopy) {
-        DrawHudTextLine(14, y, RGB(249, 115, 22), "=== FOURM F8 CONSOLE (quit, reconnect, connect <ip:port>, status, clear) ===");
+        RECT conBg{8, 34, HUD_W - 8, HUD_H - 12};
+        HBRUSH cBrush = CreateSolidBrush(RGB(12, 15, 22));
+        FillRect(g_memDc, &conBg, cBrush);
+        DeleteObject(cBrush);
+        std::string hdr = "=== FOURM F8 CONSOLE  (Up/Down: history | filter <txt> | copy | clear | netgraph | resmon | status | reconnect | quit) ===";
+        if (!consoleFilterCopy.empty()) hdr += "  [filter=" + consoleFilterCopy + "]";
+        DrawHudTextLine(14, y, RGB(249, 115, 22), hdr);
         y += 22;
-        for (const auto& cl : consoleCopy) {
-            DrawHudTextLine(14, y, RGB(203, 213, 225), cl);
+        size_t maxLines = 18;
+        size_t startIdx = consoleCopy.size() > maxLines ? (consoleCopy.size() - maxLines) : 0;
+        for (size_t i = startIdx; i < consoleCopy.size(); ++i) {
+            const auto& cl = consoleCopy[i];
+            COLORREF col = RGB(203, 213, 225);
+            if (cl.find("ERR") != std::string::npos || cl.find("Err") != std::string::npos ||
+                cl.find("CRASH") != std::string::npos || cl.find("FATAL") != std::string::npos) {
+                col = RGB(248, 113, 113);
+            } else if (cl.find("Warn") != std::string::npos || cl.find("WARN") != std::string::npos) {
+                col = RGB(251, 191, 36);
+            } else if (cl.find("[Net]") != std::string::npos || cl.find("[Sync]") != std::string::npos) {
+                col = RGB(56, 189, 248);
+            } else if (cl.find("[Lua]") != std::string::npos || cl.find("[Resource]") != std::string::npos) {
+                col = RGB(74, 222, 128);
+            }
+            DrawHudTextLine(14, y, col, cl);
             y += 18;
         }
-        DrawHudTextLine(14, y + 4, RGB(56, 189, 248), "f8> " + consoleInputCopy + "_");
+        DrawHudTextLine(14, HUD_H - 42, RGB(56, 189, 248), "f8> " + consoleInputCopy + "_");
     }
     if (!notif.empty()) {
         DrawHudTextLine(14, HUD_H - 34, RGB(74, 222, 128), "[Notice] " + notif);
@@ -5359,32 +5443,61 @@ void GTAIVAdapter::RenderOverlay(void* d3dDevice) {
     } // HUD content
     if (statsVisible && !menuCopy) DrawHudTextLine(14,HUD_H-58,RGB(225,238,245),statsLine);
     if (netgraphVisible && !menuCopy) {
-        const int gx = HUD_W - 430;
-        RECT ngRect{gx - 10, 8, HUD_W - 8, 250};
-        HBRUSH ngBg = CreateSolidBrush(RGB(14, 18, 26));
+        const int gx = HUD_W - 450;
+        RECT ngRect{gx - 10, 8, HUD_W - 8, 330};
+        HBRUSH ngBg = CreateSolidBrush(RGB(12, 16, 24));
         FillRect(g_memDc, &ngRect, ngBg);
         DeleteObject(ngBg);
-        DrawHudTextLine(gx, 12, RGB(249, 115, 22), "FOURM NETGRAPH & RESMON (F9)");
-        DrawHudTextLine(gx, 32, RGB(226, 232, 240), statsLine);
+        DrawHudTextLine(gx, 12, RGB(249, 115, 22), "FOURM PERFORMANCE & RESMON (F9)");
+        char hwBuf[192];
+        std::snprintf(hwBuf, sizeof(hwBuf),
+            "FPS: %.0f (%.1fms)  CPU: %.1f%%  RAM: %.0fMB  VRAM Free: %.0fMB",
+            s_fpsLive, (s_fpsLive > 0.1f ? 1000.0f / s_fpsLive : 0.0f),
+            s_cpuPct, s_ramMb, s_vramFreeMb);
+        DrawHudTextLine(gx, 32, RGB(74, 222, 128), hwBuf);
+
+        // 60-sample frame-time sparkline graph
+        const int graphX = gx;
+        const int graphY = 54;
+        const int graphW = 420;
+        const int graphH = 44;
+        RECT gBox{graphX, graphY, graphX + graphW, graphY + graphH};
+        HBRUSH gBg = CreateSolidBrush(RGB(20, 26, 38));
+        FillRect(g_memDc, &gBox, gBg);
+        DeleteObject(gBg);
+        for (int i = 0; i < 60; ++i) {
+            int idx = (s_frameTimeHead + i) % 60;
+            float ft = s_frameTimesMs[idx];
+            if (ft <= 0.0f) continue;
+            int barH = std::clamp(static_cast<int>((ft / 50.0f) * graphH), 2, graphH);
+            COLORREF bCol = (ft <= 17.5f) ? RGB(74, 222, 128) : ((ft <= 34.0f) ? RGB(251, 191, 36) : RGB(248, 113, 113));
+            RECT bar{graphX + i * 7, graphY + graphH - barH, graphX + i * 7 + 5, graphY + graphH};
+            HBRUSH bb = CreateSolidBrush(bCol);
+            FillRect(g_memDc, &bar, bb);
+            DeleteObject(bb);
+        }
+
         char netBuf[192];
         std::snprintf(netBuf, sizeof(netBuf),
             "RTT: %ums  Loss/Retry: %u/%u  TX: %.1f KB/s  RX: %.1f KB/s",
             netCopy.rttMs, netCopy.gaps, netCopy.retries,
             netCopy.txBytesPerSec / 1024.0, netCopy.rxBytesPerSec / 1024.0);
-        DrawHudTextLine(gx, 52, RGB(56, 189, 248), netBuf);
+        DrawHudTextLine(gx, 106, RGB(56, 189, 248), netBuf);
         std::snprintf(netBuf, sizeof(netBuf),
             "Clones: %u  Players: %u  Vehicles: %u  SyncUs: %.0f",
             netCopy.clones, netCopy.remotePlayers, netCopy.remoteVehicles, syncUs_);
-        DrawHudTextLine(gx, 72, RGB(148, 163, 184), netBuf);
-        DrawHudTextLine(gx, 96, RGB(249, 115, 22), "RESOURCE MONITOR (CPU / tick):");
-        int ry = 116;
+        DrawHudTextLine(gx, 126, RGB(148, 163, 184), netBuf);
+        DrawHudTextLine(gx, 150, RGB(249, 115, 22), "RESOURCE MONITOR (CPU / tick):");
+        int ry = 170;
         if (resmonCopy.empty()) {
             DrawHudTextLine(gx, ry, RGB(148, 163, 184), "  (sampling active Lua threads...)");
         } else {
             for (const auto& rl : resmonCopy) {
-                DrawHudTextLine(gx, ry, RGB(74, 222, 128), "  " + rl);
+                bool laggy = (rl.find("ms") != std::string::npos && rl.find("0.") == std::string::npos) ||
+                             rl.find("LAG") != std::string::npos;
+                DrawHudTextLine(gx, ry, laggy ? RGB(248, 113, 113) : RGB(74, 222, 128), "  " + rl);
                 ry += 18;
-                if (ry > 234) break;
+                if (ry > 312) break;
             }
         }
     }
@@ -5746,20 +5859,77 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
                 consoleOpen_ = false;
                 return true;
             }
+            if (wParam == VK_UP) {
+                std::lock_guard<std::mutex> lock(uiMutex_);
+                if (!consoleHistory_.empty()) {
+                    consoleHistoryIdx_ = std::min(consoleHistoryIdx_ + 1, static_cast<int>(consoleHistory_.size()) - 1);
+                    consoleInput_ = consoleHistory_[consoleHistoryIdx_];
+                }
+                return true;
+            }
+            if (wParam == VK_DOWN) {
+                std::lock_guard<std::mutex> lock(uiMutex_);
+                if (consoleHistoryIdx_ > 0) {
+                    consoleHistoryIdx_--;
+                    consoleInput_ = consoleHistory_[consoleHistoryIdx_];
+                } else {
+                    consoleHistoryIdx_ = -1;
+                    consoleInput_.clear();
+                }
+                return true;
+            }
             if (wParam == VK_RETURN) {
-                if (!consoleInput_.empty()) {
-                    if (consoleInput_ == "/stats" || consoleInput_ == "stats") {
+                std::string cmd;
+                {
+                    std::lock_guard<std::mutex> lock(uiMutex_);
+                    cmd = consoleInput_;
+                    consoleInput_.clear();
+                    consoleHistoryIdx_ = -1;
+                    if (!cmd.empty()) {
+                        if (consoleHistory_.empty() || consoleHistory_.front() != cmd) {
+                            consoleHistory_.insert(consoleHistory_.begin(), cmd);
+                            if (consoleHistory_.size() > 40) consoleHistory_.pop_back();
+                        }
+                    }
+                }
+                if (!cmd.empty()) {
+                    if (cmd == "/stats" || cmd == "stats") {
                         g_showStats.store(!g_showStats.load());
-                    } else if (consoleInput_ == "/netgraph" || consoleInput_ == "netgraph" ||
-                               consoleInput_ == "/resmon" || consoleInput_ == "resmon") {
+                    } else if (cmd == "/netgraph" || cmd == "netgraph" ||
+                               cmd == "/resmon" || cmd == "resmon") {
                         ToggleNetgraph();
-                    } else if (consoleInput_ == "clear") {
+                    } else if (cmd == "clear") {
                         std::lock_guard<std::mutex> lock(uiMutex_);
                         consoleLines_.clear();
+                    } else if (cmd == "help") {
+                        PushConsoleLog("Commands: help, clear, filter <text>, copy, stats, netgraph, resmon, status, reconnect, connect <ip:port>, quit");
+                    } else if (cmd.rfind("filter", 0) == 0) {
+                        std::string term = (cmd.size() > 7) ? cmd.substr(7) : "";
+                        std::lock_guard<std::mutex> lock(uiMutex_);
+                        consoleFilter_ = term;
+                    } else if (cmd == "copy") {
+                        std::string clip;
+                        {
+                            std::lock_guard<std::mutex> lock(uiMutex_);
+                            for (const auto& l : consoleLines_) clip += l + "\r\n";
+                        }
+                        if (!clip.empty() && OpenClipboard(nullptr)) {
+                            EmptyClipboard();
+                            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, clip.size() + 1);
+                            if (hg) {
+                                void* ptr = GlobalLock(hg);
+                                if (ptr) {
+                                    std::memcpy(ptr, clip.c_str(), clip.size() + 1);
+                                    GlobalUnlock(hg);
+                                    SetClipboardData(CF_TEXT, hg);
+                                }
+                            }
+                            CloseClipboard();
+                            PushConsoleLog("[Console] Copied logs to clipboard.");
+                        }
                     } else if (onConsoleCmd_) {
-                        onConsoleCmd_(consoleInput_);
+                        onConsoleCmd_(cmd);
                     }
-                    consoleInput_.clear();
                 }
                 return true;
             }

@@ -193,6 +193,27 @@ async function refreshStatus() {
     document.getElementById('nickBadge').textContent = appStatus.nickname || 'Player';
     document.getElementById('settingNickname').value = appStatus.nickname || '';
     document.getElementById('settingGtaPath').value = appStatus.gtaPath || '';
+    const wEl = document.getElementById('settingWidth');
+    const hEl = document.getElementById('settingHeight');
+    const presetEl = document.getElementById('settingResPreset');
+    if (wEl && hEl && presetEl) {
+        const w = appStatus.width || 1280;
+        const h = appStatus.height || 720;
+        wEl.value = w;
+        hEl.value = h;
+        const key = `${w}x${h}`;
+        presetEl.value = Array.from(presetEl.options).some(o => o.value === key) ? key : 'custom';
+    }
+    const flags = new Set(appStatus.commandlineFlags || []);
+    document.querySelectorAll('.cmd-chk').forEach(chk => { chk.checked = flags.has(chk.value); });
+    const ccEl = document.getElementById('settingCmdCustom');
+    if (ccEl) ccEl.value = appStatus.commandlineCustom || '';
+    const drEl = document.getElementById('chkDiscordRpc');
+    if (drEl) drEl.checked = appStatus.discordRpc !== false;
+    const dcEl = document.getElementById('chkDiscordChar');
+    if (dcEl) dcEl.checked = appStatus.discordShowChar !== false;
+    const cuEl = document.getElementById('chkCrashConsent');
+    if (cuEl) cuEl.checked = appStatus.crashUploadConsent === true;
     document.getElementById('statGtaVer').textContent = appStatus.gtaFound ? appStatus.gtaVersion : 'Not Found';
 
     const pill = document.getElementById('gtaStatusPill');
@@ -286,14 +307,76 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(refreshAll, 900);
     };
 
+    const browseBtn = document.getElementById('btnBrowseGta');
+    if (browseBtn) {
+        browseBtn.onclick = async () => {
+            const res = await apiPost('/api/browse-gta', {});
+            if (res.ok && res.path) {
+                document.getElementById('settingGtaPath').value = res.path;
+                showToast('Selected: ' + res.path);
+            }
+        };
+    }
+    const presetSel = document.getElementById('settingResPreset');
+    if (presetSel) {
+        presetSel.onchange = () => {
+            if (presetSel.value !== 'custom') {
+                const [w, h] = presetSel.value.split('x');
+                document.getElementById('settingWidth').value = w;
+                document.getElementById('settingHeight').value = h;
+            }
+        };
+    }
+
     document.getElementById('btnSaveSettings').onclick = async () => {
         const nickname = document.getElementById('settingNickname').value.trim() || 'Player';
         const gtaPath = document.getElementById('settingGtaPath').value.trim();
-        await apiPost('/api/settings', { nickname, gtaPath });
+        const width = parseInt(document.getElementById('settingWidth').value, 10) || 1280;
+        const height = parseInt(document.getElementById('settingHeight').value, 10) || 720;
+        const commandlineFlags = Array.from(document.querySelectorAll('.cmd-chk:checked')).map(c => c.value);
+        const commandlineCustom = (document.getElementById('settingCmdCustom').value || '').trim();
+        const discordRpc = document.getElementById('chkDiscordRpc').checked;
+        const discordShowChar = document.getElementById('chkDiscordChar').checked;
+        const crashUploadConsent = document.getElementById('chkCrashConsent').checked;
+        const res = await apiPost('/api/settings', {
+            nickname, gtaPath, width, height, commandlineFlags, commandlineCustom,
+            discordRpc, discordShowChar, crashUploadConsent
+        });
         await refreshStatus();
-        document.getElementById('settingsStatus').textContent = appStatus.gtaStatus;
-        showToast('Settings saved');
+        document.getElementById('settingsStatus').textContent = res.restartRequired
+            ? (appStatus.gtaStatus + ' — Restart GTA IV / launcher to apply commandline & resolution changes.')
+            : appStatus.gtaStatus;
+        showToast(res.restartRequired ? 'Saved! Please restart GTA IV to apply changes.' : 'Settings saved');
     };
+
+    let lastCrashReport = null;
+    async function loadCrashReports() {
+        const rep = await apiGet('/api/crash-reports');
+        lastCrashReport = rep;
+        const meta = document.getElementById('crashReportMeta');
+        const body = document.getElementById('crashReportBody');
+        if (!meta || !body) return;
+        const dumps = (rep.dumps || []).map(d => `${d.name} (${Math.round((d.size || 0) / 1024)} KB)`).join(', ');
+        meta.textContent = rep.hasCrash
+            ? `Crash detected | GTA: ${rep.gtaVersion} | Build: ${rep.clientBuild} | Resource: ${rep.problemResource || 'unknown'} | Dumps: ${dumps || 'none'}`
+            : `No crash dumps found | GTA: ${rep.gtaVersion} | Build: ${rep.clientBuild}`;
+        body.textContent = (rep.crashSummary || '') + (rep.logTail ? ('\n--- Client Log Tail ---\n' + rep.logTail) : '');
+    }
+    const btnScanCrash = document.getElementById('btnRefreshCrashes');
+    if (btnScanCrash) btnScanCrash.onclick = loadCrashReports;
+    const btnCopyCrash = document.getElementById('btnCopyCrashReport');
+    if (btnCopyCrash) {
+        btnCopyCrash.onclick = async () => {
+            if (!lastCrashReport) await loadCrashReports();
+            try {
+                await navigator.clipboard.writeText(JSON.stringify(lastCrashReport, null, 2));
+                showToast('Diagnostic report copied to clipboard');
+            } catch (_) {
+                showToast('Could not access clipboard');
+            }
+        };
+    }
+    loadCrashReports().catch(() => {});
 
     document.getElementById('btnStartLocalServer').onclick = async () => {
         const res = await apiPost('/api/start-server', {});
