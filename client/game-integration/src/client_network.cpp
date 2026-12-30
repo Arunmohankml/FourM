@@ -166,6 +166,7 @@ bool ClientNetwork::Connect(const std::string& host, uint16_t port, const std::s
     lastSentVehicleId_ = INVALID_ENTITY_ID;
     pendingBindCarHandle_ = 0;
     connected_.store(false);
+    discord_.Close();
     lastRecvMs_ = UdpSocket::NowMs();
 
     ByteWriter w;
@@ -183,6 +184,7 @@ void ClientNetwork::Disconnect() {
         SendReliable(PacketType::Disconnect, {});
     }
     connected_.store(false);
+    discord_.Close();
     socket_.Close();
     if (platformReady_) UdpSocket::ShutdownPlatform();
     platformReady_ = false;
@@ -529,6 +531,34 @@ void ClientNetwork::Tick() {
         tel.remotePlayers = static_cast<uint32_t>(remotePlayers_.size());
         tel.remoteVehicles = static_cast<uint32_t>(remoteVehicles_.size());
         adapter_.SetNetworkTelemetry(tel);
+
+        // Live Discord Rich Presence update (throttled internally to every 4s)
+        {
+            static bool s_cfgLoaded = false;
+            if (!s_cfgLoaded) {
+                s_cfgLoaded = true;
+                std::ifstream cf("fourm_connect.json");
+                if (cf.is_open()) {
+                    nlohmann::json cj = nlohmann::json::parse(cf, nullptr, false);
+                    if (cj.is_object()) {
+                        discord_.SetEnabled(cj.value("discordRpc", true));
+                        discord_.SetShowCharacterName(cj.value("discordShowChar", true));
+                        std::string aid = cj.value("discordAppId", "");
+                        if (!aid.empty()) discord_.SetAppId(aid);
+                    }
+                }
+            }
+            const bool inVeh = (lastSentPlayerSnap_.vehicleId != INVALID_ENTITY_ID && lastSentPlayerSnap_.vehicleId != 0);
+            const char* activity = !connected_.load() ? "In Menu"
+                                 : (inVeh ? (lastSentPlayerSnap_.seatIndex == 0 ? "Driving in Liberty City" : "In a vehicle")
+                                          : "Walking in Liberty City");
+            discord_.UpdatePresence("FourM Multiplayer",
+                                    connected_.load() ? serverEp_.ToString() : "",
+                                    connected_.load() ? static_cast<int>(remotePlayers_.size() + 1) : 0,
+                                    32,
+                                    lua_.LocalPlayerName(),
+                                    activity);
+        }
         s_prevTelemetryMs = nowMs;
         s_prevBytesIn = bytesIn_;
         s_prevBytesOut = bytesOut_;
@@ -969,6 +999,7 @@ void ClientNetwork::ProcessIncoming(uint64_t nowMs) {
         } else if (type == PacketType::Disconnect) {
             std::string reason = r.ReadString(128);
             connected_.store(false);
+    discord_.Close();
             Disconnect();
             adapter_.PushNotification("Disconnected: " + reason);
             return;

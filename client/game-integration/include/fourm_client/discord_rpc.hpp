@@ -17,6 +17,13 @@ public:
 
     ~DiscordRpcClient() { Close(); }
 
+    void SetAppId(const std::string& appId) {
+        if (appId.empty() || appId == appId_) return;
+        appId_ = appId;
+        Close();
+        nextRetryMs_ = 0;
+    }
+
     void SetEnabled(bool enabled) {
         enabled_ = enabled;
         if (!enabled_) Close();

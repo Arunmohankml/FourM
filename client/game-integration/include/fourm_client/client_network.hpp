@@ -6,6 +6,7 @@
 #include "fourm/replication.hpp"
 #include "fourm/udp_socket.hpp"
 #include "fourm_client/client_lua.hpp"
+#include "fourm_client/discord_rpc.hpp"
 #include "fourm_client/gtaiv_adapter.hpp"
 
 #include <atomic>
@@ -141,6 +142,7 @@ private:
     uint32_t prevLocalWeapon_ = 0;
     uint16_t prevLocalMoveFlags_ = 0;
     std::mutex mutex_;
+    DiscordRpcClient discord_;
 };
 
 } // namespace fourm::client
