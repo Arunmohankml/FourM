@@ -52,6 +52,7 @@ CreateThread(function()
                 local openChat = IsGameKeyboardKeyJustPressed(20) or IsGameKeyboardKeyJustPressed(21) -- T or Y
                 if openChat or openSlash then
                     chatInputActive = true
+                    SetPlayerControl(GetPlayerId(), false)
                     SendNUIMessage({
                         meta = 'openChatBox',
                         prefill = openSlash and '/' or ''
