@@ -566,6 +566,11 @@ int Lua_InvokeNative(lua_State* L) {
 
     // Track resource-owned native handles for clean live hot-reload/stop.
     switch (hash) {
+    case 0x1A6203EA: // SET_PLAYER_CONTROL
+        if (argIdx >= 2) {
+            clr->Adapter().SetScriptControlLocked(rawArgs[1] == 0);
+        }
+        break;
     case 0x2F1D6843: // CREATE_CAR
         if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
             clr->TrackResourceEntity(0, static_cast<uint32_t>(outSlots[0].iBuf[0]));

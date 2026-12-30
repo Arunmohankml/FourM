@@ -1965,74 +1965,8 @@ void GTAIVAdapter::ApplyEarlyPatches() {
     }
     AdapterLog("[Adapter] Disabled CTimer::m_UserPause freeze (" + std::to_string(pausePatches) + "/3 early patches applied)");
 
-    // Keep 3D world rendering live on non-Map menu pages (hooked in InstallHooks at 0x63B4AC),
-    // and make native menu backdrop + containers transparent dark instead of solid black.
-    // 0x0002108B: jz +0x2C -> jmp +0x2C (prevent forcing solid black menu fade CMenuFade::Start(0,0,255))
-    auto* pMenuFadeBlk = reinterpret_cast<uint8_t*>(base + 0x0002108B);
-    if (pMenuFadeBlk[0] == 0x74 && pMenuFadeBlk[1] == 0x2C &&
-        VirtualProtect(pMenuFadeBlk, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        *pMenuFadeBlk = 0xEB;
-        VirtualProtect(pMenuFadeBlk, 1, oldProt, &oldProt);
-    }
-    // 0x0038C3F3: mov byte ptr [0x00F0C00F], 0xFF -> 0x48 (transparent dark menu backdrop over live world)
-    auto* pMenuAlpha = reinterpret_cast<uint8_t*>(base + 0x0038C3F9);
-    if (pMenuAlpha[-6] == 0xC6 && pMenuAlpha[-5] == 0x05 && *pMenuAlpha == 0xFF &&
-        VirtualProtect(pMenuAlpha, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        *pMenuAlpha = 0x48;
-        VirtualProtect(pMenuAlpha, 1, oldProt, &oldProt);
-    }
-    // Patch CMenuManager fullscreen background sprite [0x010C7500] & panel/container sprites [0x010C74EC]
-    // from push 0xFF (opaque black) to translucent dark:
-    auto patchPushAlpha = [&](uintptr_t rva, uint8_t alpha) {
-        auto* p = reinterpret_cast<uint8_t*>(base + rva);
-        if (p[-1] == 0x68 && p[0] == 0xFF && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 &&
-            VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-            *p = alpha;
-            VirtualProtect(p, 1, oldProt, &oldProt);
-        }
-    };
-    // Dynamic alpha push at 0x00393A26: opaque (0xFF) on Map (0x31/0x3E), translucent dark (0x48) on Settings/menus
-    g_addrMenuPageId = base + 0x00CC7854;
-    g_menuBgCont = base + 0x00393A2B;
-    auto* pBgPush = reinterpret_cast<uint8_t*>(base + 0x00393A26);
-    if (pBgPush[0] == 0x68 && pBgPush[1] == 0xFF && pBgPush[2] == 0x00 &&
-        pBgPush[3] == 0x00 && pBgPush[4] == 0x00 &&
-        VirtualProtect(pBgPush, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        intptr_t relBg = reinterpret_cast<intptr_t>(&Hooked_MenuBgAlphaPush) -
-                         (reinterpret_cast<intptr_t>(pBgPush) + 5);
-        pBgPush[0] = 0xE9;
-        std::memcpy(pBgPush + 1, &relBg, 4);
-        VirtualProtect(pBgPush, 5, oldProt, &oldProt);
-    } else {
-        patchPushAlpha(0x00393A28, 0x48); // Fullscreen menu background sprite [0x010C7500]
-    }
-    patchPushAlpha(0x0039387A, 0x52); // Menu bar/panel sprite [0x010C74EC]
-    patchPushAlpha(0x0039388D, 0x52);
-    patchPushAlpha(0x00393981, 0x52);
-    patchPushAlpha(0x003939AA, 0x52);
-    // Make native GTA IV menu container boxes (panels, option rows, headers) transparent instead of solid black
-    // 0x0038B684: or bl, 0xFF -> mov bl, 0x78; nop (header/panel containers)
-    auto* pContAlpha1 = reinterpret_cast<uint8_t*>(base + 0x0038B684);
-    if (pContAlpha1[0] == 0x80 && pContAlpha1[1] == 0xCB && pContAlpha1[2] == 0xFF &&
-        VirtualProtect(pContAlpha1, 3, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        pContAlpha1[0] = 0xB3; pContAlpha1[1] = 0x78; pContAlpha1[2] = 0x90;
-        VirtualProtect(pContAlpha1, 3, oldProt, &oldProt);
-    }
-    // 0x0038AEBC: mov byte ptr [esp+10h], 0xFF -> 0x78 (menu panel/row black/grey fill)
-    auto* pContAlpha2 = reinterpret_cast<uint8_t*>(base + 0x0038AEC0);
-    if (pContAlpha2[-4] == 0xC6 && pContAlpha2[-3] == 0x44 && pContAlpha2[-2] == 0x24 && *pContAlpha2 == 0xFF &&
-        VirtualProtect(pContAlpha2, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        *pContAlpha2 = 0x78;
-        VirtualProtect(pContAlpha2, 1, oldProt, &oldProt);
-    }
-    // 0x0038D5C4: mov byte ptr [esp+28h], 0xFF -> 0x78 (main list container boxes)
-    auto* pContAlpha3 = reinterpret_cast<uint8_t*>(base + 0x0038D5C8);
-    if (pContAlpha3[-4] == 0xC6 && pContAlpha3[-3] == 0x44 && pContAlpha3[-2] == 0x24 && *pContAlpha3 == 0xFF &&
-        VirtualProtect(pContAlpha3, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        *pContAlpha3 = 0x78;
-        VirtualProtect(pContAlpha3, 1, oldProt, &oldProt);
-    }
-    AdapterLog("[Adapter] Patched native GTA IV menu backdrop & containers to transparent dark");
+    // Native GTA IV pause menu / Map rendering & backdrops left completely unmodified
+    // so the 2D Liberty City Map tiles, radar, waypoints, and Settings pages work 100% natively.
 
     // GTA V-style 0-ammo weapon persistence (1.0.7.0 CPedWeapons):
     // 0x005AA80A: SelectSlot skips RemoveSlot/Unarmed when ammo == 0 (jnz +9 -> jmp +9)
@@ -2216,24 +2150,7 @@ bool GTAIVAdapter::InstallHooks() {
             ApplyEarlyPatches();
             g_gtaBase = baseAddr_;
 
-            // Conditional 3D world render check at 0x0063B4AC: keep Map (page 0x31) using native 2D Map tiles,
-            // while rendering the live 3D world behind Settings / Controls / Audio / Display / Graphics / Stats / Brief.
-            auto* pRpCheck = reinterpret_cast<uint8_t*>(baseAddr_ + 0x0063B4AC);
-            DWORD rpProt = 0;
-            if (pRpCheck[0] == 0x80 && pRpCheck[1] == 0x3D && pRpCheck[7] == 0x0F && pRpCheck[8] == 0x85 &&
-                VirtualProtect(pRpCheck, 13, PAGE_EXECUTE_READWRITE, &rpProt)) {
-                g_addrMenuActive2 = baseAddr_ + 0x00CC7F6F;
-                g_addrMenuPageId  = baseAddr_ + 0x00CC7854;
-                g_renderPhaseCont = baseAddr_ + 0x0063B4B9;
-                g_renderPhaseSkip = baseAddr_ + 0x0063B753;
-                intptr_t rel = reinterpret_cast<intptr_t>(&Hooked_RenderPhaseMenuCheck) -
-                               (reinterpret_cast<intptr_t>(pRpCheck) + 5);
-                pRpCheck[0] = 0xE9;
-                std::memcpy(pRpCheck + 1, &rel, 4);
-                std::memset(pRpCheck + 5, 0x90, 8);
-                VirtualProtect(pRpCheck, 13, rpProt, &rpProt);
-                AdapterLog("[Adapter] Hooked CRenderPhase menu check (Map=0x31 native tiles, Settings=live 3D world)");
-            }
+            // Leave CRenderPhase menu check (0x0063B4AC) completely unmodified so the native 2D Map works cleanly.
 
             // Hook CEpisodes::IsEpisodeAvaliable (RVA 0x414810) to force normal GTA IV (episode 0, no EFLC)
             void* epAddr = reinterpret_cast<void*>(baseAddr_ + 0x414810);
@@ -5919,6 +5836,13 @@ bool GTAIVAdapter::HandleWindowMessage(unsigned int msg, uintptr_t wParam, intpt
             msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_MOUSEWHEEL) {
             ClipCursor(nullptr);
             return true;
+        }
+    }
+    if (scriptControlLocked_.load() && !consoleOpen_ && !nuiMouseActive_ && !scriptMenuActive_) {
+        if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR) {
+            if (wParam != VK_ESCAPE && wParam != VK_F8 && wParam != VK_F9 && wParam != VK_TAB) {
+                return true;
+            }
         }
     }
     if (msg == WM_KEYDOWN) {

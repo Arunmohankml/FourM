@@ -168,6 +168,7 @@ public:
     void AddScriptMenuWheel(int delta) { menuWheel_.fetch_add(delta); }
     bool ScriptMenuActive() const { return scriptMenuActive_.load(); }
     void SetNuiMouseActive(bool active) { nuiMouseActive_ = active; }
+    void SetScriptControlLocked(bool locked) { scriptControlLocked_.store(locked); }
     void SetPreloadStandby(bool standby);
     bool IsPreloadStandby() const { return preloadStandby_.load(); }
 
@@ -379,6 +380,7 @@ private:
     std::atomic<bool> menuOpen_{false};
     std::atomic<bool> showPlayerList_{false};
     std::atomic<bool> nuiMouseActive_{false};
+    std::atomic<bool> scriptControlLocked_{false};
     std::string chatInput_;
     std::string consoleInput_;
     std::vector<std::string> consoleLines_;

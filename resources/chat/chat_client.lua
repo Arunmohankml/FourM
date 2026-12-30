@@ -8,6 +8,12 @@ local function pushLine(name, color, message)
     })
 end
 
+local function closeChatUi()
+    chatInputActive = false
+    SetNuiFocus(false, false)
+    SetPlayerControl(GetPlayerId(), true)
+end
+
 function printChatLine(name, color, message)
     pushLine(name, color, message)
 end
@@ -25,8 +31,7 @@ AddEventHandler('fourm:notify', function(msg)
 end)
 
 RegisterNUICallback('chatResult', function(data, cb)
-    chatInputActive = false
-    SetNuiFocus(false, false)
+    closeChatUi()
 
     if data and type(data.message) == 'string' and #data.message > 0 then
         local msg = data.message
@@ -42,16 +47,21 @@ CreateThread(function()
     while true do
         Wait(0)
         if not chatInputActive then
-            local openSlash = IsGameKeyboardKeyJustPressed(53) -- / key
-            local openChat = IsGameKeyboardKeyJustPressed(20) or IsGameKeyboardKeyJustPressed(21) -- T or Y
-            if openChat or openSlash then
-                chatInputActive = true
-                SendNUIMessage({
-                    meta = 'openChatBox',
-                    prefill = openSlash and '/' or ''
-                })
-                SetNuiFocus(true, false)
+            if not IsPauseMenuActive() then
+                local openSlash = IsGameKeyboardKeyJustPressed(53) -- / key
+                local openChat = IsGameKeyboardKeyJustPressed(20) or IsGameKeyboardKeyJustPressed(21) -- T or Y
+                if openChat or openSlash then
+                    chatInputActive = true
+                    SendNUIMessage({
+                        meta = 'openChatBox',
+                        prefill = openSlash and '/' or ''
+                    })
+                    SetNuiFocus(true, false)
+                end
             end
+        elseif IsGameKeyboardKeyJustPressed(1) then -- ESC safety release
+            SendNUIMessage({ meta = 'closeChatBox' })
+            closeChatUi()
         end
     end
 end)
