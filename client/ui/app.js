@@ -388,6 +388,34 @@ document.addEventListener('DOMContentLoaded', () => {
         btnRow.style.display = 'flex';
         cancelRow.style.display = 'none';
         modal.style.display = 'flex';
+        btnRow.style.display = 'flex';
+        cancelRow.style.display = 'flex';
+        cdEl.style.display = 'none';
+
+        const confirmBtn = document.getElementById('btnConfirmRestart');
+        let remaining = 6;
+        let restarting = false;
+        const doRestart = async () => {
+            if (restarting) return;
+            restarting = true;
+            stopRestartCountdown();
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = 'Restarting...';
+            try {
+                await apiPost('/api/restart-launcher', {});
+            } catch (_) {}
+        };
+
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = `Restart Now (${remaining})`;
+        restartTimer = setInterval(() => {
+            remaining--;
+            if (remaining > 0) {
+                confirmBtn.textContent = `Restart Now (${remaining})`;
+            } else {
+                doRestart();
+            }
+        }, 1000);
 
         document.getElementById('btnRevertSettings').onclick = async () => {
             stopRestartCountdown();
@@ -403,25 +431,7 @@ document.addEventListener('DOMContentLoaded', () => {
             showToast('Restart cancelled (changes remain saved)');
         };
 
-        document.getElementById('btnConfirmRestart').onclick = () => {
-            btnRow.style.display = 'none';
-            cancelRow.style.display = 'flex';
-            cdEl.style.display = 'block';
-            let remaining = 6;
-            cdEl.textContent = `Restarting in ${remaining}...`;
-            restartTimer = setInterval(async () => {
-                remaining--;
-                if (remaining > 0) {
-                    cdEl.textContent = `Restarting in ${remaining}...`;
-                } else {
-                    stopRestartCountdown();
-                    cdEl.textContent = 'Restarting now...';
-                    try {
-                        await apiPost('/api/restart-launcher', {});
-                    } catch (_) {}
-                }
-            }, 1000);
-        };
+        confirmBtn.onclick = doRestart;
     };
 
     let lastCrashReport = null;

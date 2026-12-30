@@ -1703,27 +1703,29 @@ int main(int argc, char** argv) {
             } else if (path == "/api/restart-launcher" && method == "POST") {
                 SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
                 closesocket(c);
-                std::wstring selfExe = (exeDir / "FourMLauncher.exe").wstring();
-                std::wstring selfDir = exeDir.wstring();
+                wchar_t selfPathBuf[MAX_PATH] = {};
+                DWORD nLen = GetModuleFileNameW(nullptr, selfPathBuf, MAX_PATH);
+                std::wstring selfExe = (nLen > 0) ? std::wstring(selfPathBuf, nLen) : (exeDir / "FourMLauncher.exe").wstring();
+                std::wstring selfDir = std::filesystem::path(selfExe).parent_path().wstring();
                 HANDLE hOldGta = rt.hGtaProcess;
                 if (hOldGta) {
                     TerminateProcess(hOldGta, 0);
                     CloseHandle(hOldGta);
                     rt.hGtaProcess = nullptr;
                 }
-                std::thread([selfExe, selfDir]() {
-                    Sleep(450);
-                    STARTUPINFOW si{}; si.cb = sizeof(si);
-                    PROCESS_INFORMATION pi{};
-                    std::wstring cmd = L"\"" + selfExe + L"\"";
-                    if (CreateProcessW(selfExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0,
-                                       nullptr, selfDir.c_str(), &si, &pi)) {
-                        CloseHandle(pi.hThread);
-                        CloseHandle(pi.hProcess);
-                    }
-                    ExitProcess(0);
-                }).detach();
-                continue;
+                // Spawn detached cmd helper so this process exits completely (freeing mutex/port/WebView2) before relaunching.
+                std::wstring cmd = L"cmd.exe /c \"ping 127.0.0.1 -n 3 >nul & start \"\" /D \"" + selfDir + L"\" \"" + selfExe + L"\"\"";
+                STARTUPINFOW si{}; si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESHOWWINDOW;
+                si.wShowWindow = SW_HIDE;
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                                   nullptr, selfDir.c_str(), &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                ExitProcess(0);
             } else if (path == "/api/favorites" && method == "POST") {
                 try {
                     auto j = nlohmann::json::parse(body);
