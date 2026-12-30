@@ -351,9 +351,10 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | MTU-aware batching (`CloneBatch`, `StateBatch`) | ✅ | ✅ | ✅ | ✅ | Verified in `replication_lab.mjs` |
 | Entity IDs, ownership, epochs & migration | ✅ | ✅ | ✅ | ✅ | `ReplicationWorld` + `AuthorityChange` |
 | Sync-tree dirty bitmasks & delta serialization | ✅ | ✅ | ✅ | ✅ | `PSG_*` (`10` groups), `VSG_*` (`13` groups), `NSG_*`, `OSG_*` |
-| Packet quantization (Smallest-3 quat + Fixed16) | ✅ | ✅ | ✅ | ✅ | `WriteQuatCompressed` (4B) & `WriteVec3Fixed16` (6B) verified in `fourm_unit_tests` |
-| Routing Buckets & instanced entity culling | ✅ | ✅ | ✅ | ✅ | `SetPlayerRoutingBucket`, `SetEntityRoutingBucket`, `GetPlayerRoutingBucket` |
-| Replicated State Bags (`GlobalState`, `Player`, `Entity`) | ✅ | ✅ | ✅ | ✅ | `PacketType::StateBagUpdate`, `AddStateBagChangeHandler` (verified in `fourm_unit_tests`) |
+| Packet quantization (Smallest-3 quat + Fixed16/Fixed24) | ✅ | ✅ | ✅ | ✅ | `WriteQuatCompressed` (4B), `WriteVec3Fixed16` (6B) & `WriteVec3Fixed24` (9B, 1mm) verified in `fourm_unit_tests` |
+| ANM1 metadata & upper-body blending | ✅ | ✅ | ✅ | ✅ | `animBlendIn`, `animSpeed`, `animFlags` (`PAF_UPPER_BODY`/`PAF_LOOP`/`PAF_HOLD_LAST`), `animStartPhase` + `0x34574B2A` |
+| Routing Buckets & instanced entity culling | ✅ | ✅ | ✅ | ✅ | `SetPlayerRoutingBucket`, `SetEntityRoutingBucket`, `GetPlayerRoutingBucket` (`WeaponFire` & `StateBagUpdate` isolated) |
+| Replicated State Bags (`GlobalState`, `Player`, `Entity`) | ✅ | ✅ | ✅ | ✅ | `PacketType::StateBagUpdate`, `SpatialGrid`-scoped `entity:` bags via `IsEntityRelevantToClient` (verified in `fourm_unit_tests`) |
 | `shared-world` NPC/traffic `CloneBatch` bridge | ✅ | ✅ | ✅ | ✅ | `SyncWorldPedState`/`SyncWorldTrafficState` streamed over unreliable `CloneBatch` |
 | Baseline recovery & reconciliation | ✅ | ✅ | ✅ | ✅ | `BaselineAck` / `BaselineReq` + `2500ms` refresh |
 | Snapshot interpolation & velocity extrapolation | ✅ | — | ✅ | ✅ | `MotionTrack` jitter buffer + `CheckedVelocity` |
@@ -372,6 +373,7 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | Custom `.wft` vehicle & `.wtd` texture streaming | ✅ | ✅ | ✅ | ✅ | `ResourceManager` `stream/` scanner + `rage::fiPackfile` `RSC\x05` hook |
 | GTA IV 1.0.7.0 Pool & Memory Expander | — | — | ✅ | 🟡 | Runtime `nomemrestrict` + expanded `VehicleStruct`/`Vehicles`/`Object`/`Task`/`PtrNode` pools |
 | Isolated per-resource Lua `_ENV` & `exports[][]` | — | ✅ | ✅ | ✅ | Clean multi-resource isolation |
+| Per-resource live hot-reload (`ensure` / `restart` / `stop`) | ✅ | ✅ | ✅ | 🟡 | `PacketType::ResourceCtrl` + HTTP file re-sync + client entity/blip/DUI/UI/Lua teardown & reload |
 
 ---
 
@@ -392,7 +394,7 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 |---|:-:|:-:|:-:|:-:|---|
 | Server-side entity creation & rate limits | ✅ | ✅ | — | ✅ | `VehicleCreate` `350ms` cooldown + `16`-vehicle limit |
 | Ownership, epoch & stale-update rejection | ✅ | ✅ | — | ✅ | `ReplicationWorld` `authorityEpoch` + `rejectedStaleUpdates` |
-| Weapon, fire-rate, damage & explosion validation | ✅ | ✅ | — | 🟡 | Damage distance/HP/cooldown checks + `160m` explosion range & `350ms` dedup |
+| Weapon, fire-rate, damage & explosion validation | ✅ | ✅ | — | 🟡 | 500ms lag-compensated hit history ring (`PlayerHistSample` + capsule ray check) + `160m` explosion range & `350ms` dedup |
 | Teleport / speed / packet flood protection | ✅ | ✅ | — | 🟡 | `250 pkt/s` per-client limiter, `ValidPlayerState`/`ValidVehicleState` |
 
 ---
@@ -416,6 +418,6 @@ Markers: `✅` Complete · `🟡` Partial / Subset · `⬜` Not Yet Implemented 
 | Automated unit & C++ replication tests | — | ✅ | ✅ | ✅ | `fourm_unit_tests` (`ctest` 100% pass) |
 | Automated headless multi-client sync labs | — | ✅ | ✅ | ✅ | `tests/sync_lab.mjs` (6 suites) & `tests/replication_lab.mjs` |
 | Packet-loss & reorder simulation | — | ✅ | ✅ | ✅ | Built into `sync_lab.mjs` & `test_protocol.cpp` |
-| SEH Minidump Crash Catcher & Native Trace | — | — | ✅ | 🟡 | `MiniDumpWriteDump` (`fourm_crash_*.dmp` + `FourM_Crash.txt` w/ `syncPhase` + `lastNativeHash`) |
+| SEH Minidump Crash Catcher & Native Trace | — | — | ✅ | 🟡 | `MiniDumpWriteDump` (`fourm_crash_*.dmp` + `FourM_Crash.txt` w/ `syncPhase`, `lastNativeHash`, & active Lua `resource`) |
 | Live `F9` Netgraph & Resource Monitor (`resmon`) | — | — | ✅ | 🟡 | `VK_F9` / `/netgraph` / `/resmon` DX9 overlay (RTT, loss/retry, TX/RX KB/s, per-resource Lua CPU); live visual check pending |
 | Client render performance monitor | — | — | ✅ | 🟡 | F8 `/stats` toggles frame rate, mean and peak intervals, and counts intervals of at least 33.33 ms. Each game launch writes `fourm_perf_<timestamp>_<pid>.log` beside the client log. Live overlay verification pending. |

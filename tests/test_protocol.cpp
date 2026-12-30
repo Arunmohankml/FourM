@@ -746,6 +746,27 @@ void TestReplicationArchitecture() {
     assert(out2.reliableCreates.size() == 2); // player 1 + vehicle 1
     assert(out3.reliableCreates.empty());    // player 3 is 600m away
 
+    ReplicationWorld crowd;
+    crowd.AddClient(1);
+    crowd.UpsertPlayer(1,p1,1000);
+    for (uint16_t id=2; id<=13; ++id) {
+        auto player=p1;
+        player.playerId=id;
+        player.position.x=float(id);
+        crowd.UpsertPlayer(id,player,1000);
+    }
+    ReplicationWorld::SyncOutput burst;
+    for (uint64_t now : {1000,1050,1100,1200,1300}) {
+        crowd.BuildClientSync(1,now,burst);
+        assert(burst.reliableCreates.size()==((now==1050 || now==1300) ? 0u : 4u));
+        if (now==1000) for(const auto& packet:burst.reliableCreates) {
+            ByteReader reader(packet.data(),packet.size());
+            reader.ReadU8(); // Entity type precedes its network ID.
+            auto id=reader.ReadU32();
+            assert(id>=ReplicationWorld::PlayerNetId(2) && id<=ReplicationWorld::PlayerNetId(5));
+        }
+    }
+
     // Stale client cannot overwrite entity owned by player 1
     uint16_t badMask = 0;
     VehicleStateSnapshot spoof = car;
@@ -811,18 +832,64 @@ void TestReplicationArchitecture() {
     assert(vxOut.windowBrokenMask == 0x0A && vxOut.extrasMask == 0x0015 &&
            vxOut.livery == 3 && vxOut.dirtLevel == 64 && vxOut.radioStation == 4);
 
-    // Quantization roundtrip: Smallest-Three Quaternion + Fixed16 Velocity
+    // Quantization roundtrip: Smallest-Three Quaternion + Fixed16 Velocity + Fixed24 Position (1mm)
     ByteWriter qw;
     Quat origQ = Quat{0.18f, -0.34f, 0.55f, 0.74f}.Normalized();
     qw.WriteQuatCompressed(origQ);
     assert(qw.Data().size() == 4);
     qw.WriteVec3Fixed16({28.5f, -14.25f, 3.75f}, 0.005f);
+    qw.WriteVec3Fixed24({1234.567f, -2345.678f, 45.678f});
+    assert(qw.Data().size() == 19);
     ByteReader qr(qw.Data().data(), qw.Data().size());
     Quat recQ = qr.ReadQuatCompressed();
     Vec3 recV = qr.ReadVec3Fixed16(0.005f);
+    Vec3 recP24 = qr.ReadVec3Fixed24();
     float qDot = std::abs(origQ.x * recQ.x + origQ.y * recQ.y + origQ.z * recQ.z + origQ.w * recQ.w);
     assert(qDot > 0.9995f);
     assert(std::abs(recV.x - 28.5f) < 0.01f && std::abs(recV.y + 14.25f) < 0.01f);
+    assert(std::abs(recP24.x - 1234.567f) < 0.002f && std::abs(recP24.y + 2345.678f) < 0.002f && std::abs(recP24.z - 45.678f) < 0.002f);
+
+    // ANM1 upper-body metadata roundtrip in PlayerState & SyncTree delta
+    PlayerStateSnapshot anm1 = p1;
+    anm1.animGroupHash = 0x11223344;
+    anm1.animNameHash = 0x55667788;
+    anm1.scriptGroup = "amb@cellphone";
+    anm1.scriptAnim = "cellphone_call_listen";
+    anm1.animFlags = static_cast<uint16_t>(PAF_UPPER_BODY | PAF_LOOP);
+    anm1.animBlendIn = 4.0f;
+    anm1.animSpeed = 1.5f;
+    anm1.animStartPhase = 0.25f;
+    ByteWriter aw;
+    aw.WritePlayerState(anm1);
+    ByteReader ar(aw.Data().data(), aw.Data().size());
+    PlayerStateSnapshot anmOut = ar.ReadPlayerState();
+    assert(ar.Ok() && ar.Remaining() == 0);
+    assert(anmOut.animFlags == (PAF_UPPER_BODY | PAF_LOOP));
+    assert(std::abs(anmOut.animBlendIn - 4.0f) < 0.15f);
+    assert(std::abs(anmOut.animSpeed - 1.5f) < 0.05f);
+    assert(std::abs(anmOut.animStartPhase - 0.25f) < 0.01f);
+
+    uint16_t anmMask = ComputePlayerDirtyMask(p1, anm1);
+    assert((anmMask & PSG_ANIMATION) != 0);
+    ByteWriter adw;
+    WritePlayerDelta(adw, ReplicationWorld::PlayerNetId(1), 5, 1, anmMask, anm1);
+    PlayerStateSnapshot anmDeltaOut = p1;
+    ByteReader adr(adw.Data().data(), adw.Data().size());
+    uint32_t adNid = 0, adVer = 0, adEp = 0; uint16_t adMask = 0;
+    assert(ReadPlayerDelta(adr, adNid, adVer, adEp, adMask, anmDeltaOut) && adr.Remaining() == 0);
+    assert(anmDeltaOut.animFlags == (PAF_UPPER_BODY | PAF_LOOP));
+    assert(std::abs(anmDeltaOut.animSpeed - 1.5f) < 0.05f);
+    assert(std::abs(anmDeltaOut.animStartPhase - 0.25f) < 0.01f);
+
+    // SpatialGrid + RoutingBucket scoping helper used by entity: State Bags
+    assert(rw.IsEntityRelevantToClient(2, ReplicationWorld::VehicleNetId(1)));
+    assert(!rw.IsEntityRelevantToClient(3, ReplicationWorld::VehicleNetId(1))); // player 3 is 600m away
+    rw.SetEntityRoutingBucket(ReplicationWorld::VehicleNetId(1), 3);
+    rw.BuildClientSync(2, 1150, out2);
+    assert(!rw.IsEntityRelevantToClient(2, ReplicationWorld::VehicleNetId(1)));
+    rw.SetEntityRoutingBucket(ReplicationWorld::VehicleNetId(1), 0);
+    assert(rw.IsEntityRelevantToClient(2, ReplicationWorld::VehicleNetId(1)));
+    rw.BuildClientSync(2, 1170, out2); // re-add vehicle 1 to client 2 baseline before bucket-7 cull test
 
     // Routing bucket isolation check: entities in different buckets are culled cleanly
     rw.SetEntityRoutingBucket(ReplicationWorld::PlayerNetId(2), 7);
@@ -831,8 +898,17 @@ void TestReplicationArchitecture() {
     assert(bOut.reliableCreates.empty() && !bOut.reliableRemoves.empty());
     rw.SetEntityRoutingBucket(ReplicationWorld::PlayerNetId(2), 0);
 
+    // Server helper smoke checks: BuildSingleResourceJson + SamplePlayerHistoryPos
+    {
+        fourm::server::ServerConfig cfg;
+        fourm::server::Server srv(cfg);
+        Vec3 hPos{};
+        assert(!srv.SamplePlayerHistoryPos(999, 1000, hPos));
+        assert(srv.Resources().BuildSingleResourceJson("__nonexistent__") == "{}");
+    }
+
     std::cout << "[Replication] SyncTree delta=" << dw.Data().size()
-              << "B, quat4B dot=" << qDot << ", buckets+interest+migration epoch=" << ne->authorityEpoch << " PASS\n";
+              << "B, quat4B dot=" << qDot << ", fixed24+ANM1+IsEntityRelevant+buckets PASS\n";
 }
 
 int main() {

@@ -53,6 +53,12 @@ public:
     void ShowLauncherUi(const std::string& url);
     void HideLauncherUi();
     bool LoadDownloadedResources(const std::string& cacheDir);
+    bool StopClientResource(const std::string& resName);
+    bool ReloadClientResource(const std::string& cacheDir, const std::string& resName, const std::string& singleManifestJson);
+    void TrackResourceEntity(uint8_t kind, uint32_t handle);
+    void UntrackResourceEntity(uint8_t kind, uint32_t handle);
+    void TrackResourceDui(uint32_t duiId);
+    void UntrackResourceDui(uint32_t duiId);
     void SyncNuiBounds();
 
     GTAIVAdapter& Adapter() { return adapter_; }
@@ -61,7 +67,7 @@ public:
     const std::string& LocalPlayerName() const { return localPlayerName_; }
     const std::string& CurrentResource() const { return currentResource_; }
     void RequireNextFrame() { frameSensitive_ = true; }
-    void SetCurrentResource(const std::string& res) { currentResource_ = res; }
+    void SetCurrentResource(const std::string& res);
 
     void AddThread(lua_State* co, int ref);
     void AddEventHandler(const std::string& name, int ref);
@@ -92,10 +98,15 @@ private:
     struct LuaCost { uint64_t calls=0, micros=0, worst=0; };
     std::unordered_map<std::string,LuaCost> luaCosts_;
     bool frameSensitive_ = false;
+    struct OwnedRef { int ref = -1; std::string owner; };
     struct EventHandler { int ref; std::string owner; };
     std::unordered_map<std::string, std::vector<EventHandler>> eventHandlers_;
-    std::unordered_map<std::string, int> nuiCallbacks_;
-    std::unordered_map<std::string, int> commands_;
+    std::unordered_map<std::string, OwnedRef> nuiCallbacks_;
+    std::unordered_map<std::string, OwnedRef> commands_;
+    struct OwnedHandle { uint8_t kind = 0; uint32_t handle = 0; };
+    std::unordered_map<std::string, std::vector<OwnedHandle>> resHandles_;
+    std::unordered_map<uint32_t, std::string> duiOwners_;
+    bool ExecuteSingleResource(const std::string& resObjJson, const std::string& cacheDir, int& scriptsRun, int& uiLoaded);
     struct StateBagHandler {
         uint32_t cookie = 0;
         std::string keyFilter;

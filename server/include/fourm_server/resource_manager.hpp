@@ -72,6 +72,8 @@ public:
 
     std::vector<ResourceManifest> ListResources() const;
     std::string BuildResourcesJson() const;
+    std::string BuildSingleResourceJson(const std::string& name) const;
+    void SetRuntimeHotReloadEnabled(bool enabled) { runtimeHotReload_ = enabled; }
     bool ReadStreamedFile(const std::string& resourceName, const std::string& relPath, std::string& outBytes) const;
 
     // Lua C-API helpers
@@ -112,6 +114,7 @@ private:
     uint32_t nextStateBagCookie_ = 1;
     std::vector<LuaThread> threads_;
     std::string currentLoadingResource_;
+    bool runtimeHotReload_ = false;
 };
 
 } // namespace fourm::server

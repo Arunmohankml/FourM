@@ -2,12 +2,102 @@
 #include "fourm/serializer.hpp"
 #include "nlohmann/json.hpp"
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <cstring>
 #include <charconv>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 
 namespace fourm::client {
+
+namespace {
+
+bool HttpGetToBytes(const std::string& host, uint16_t port, const std::string& path, std::string& outBody) {
+    outBody.clear();
+    if (host.empty() || port == 0 || path.empty()) return false;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    std::string portStr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) return false;
+    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        return false;
+    }
+    DWORD timeoutMs = 4000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    if (connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
+        closesocket(s);
+        freeaddrinfo(res);
+        return false;
+    }
+    freeaddrinfo(res);
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+    send(s, req.data(), static_cast<int>(req.size()), 0);
+    std::string resp;
+    char buf[4096];
+    int n = 0;
+    while ((n = recv(s, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, buf + n);
+        if (resp.size() > 32 * 1024 * 1024) break;
+    }
+    closesocket(s);
+    size_t hdrEnd = resp.find("\r\n\r\n");
+    if (hdrEnd == std::string::npos) return false;
+    if (resp.compare(0, 12, "HTTP/1.1 200") != 0 && resp.compare(0, 12, "HTTP/1.0 200") != 0) return false;
+    outBody = resp.substr(hdrEnd + 4);
+    return true;
+}
+
+void SyncHotReloadFiles(const std::string& host, uint16_t port, const std::string& cacheDir,
+                        const std::string& resName, const std::string& manifestJson) {
+    namespace fs = std::filesystem;
+    if (cacheDir.empty() || resName.empty() || port == 0) return;
+    nlohmann::json resObj = nlohmann::json::parse(manifestJson, nullptr, false);
+    if (resObj.is_discarded() || !resObj.is_object() || !resObj.contains("files")) return;
+    fs::path root(cacheDir);
+    for (const auto& fObj : resObj["files"]) {
+        std::string rel = fObj.value("path", "");
+        if (rel.empty() || rel.find("..") != std::string::npos) continue;
+        std::string urlPath = "/files/" + resName + "/" + rel;
+        for (char& c : urlPath) if (c == '\\') c = '/';
+        std::string bytes;
+        if (HttpGetToBytes(host, port, urlPath, bytes)) {
+            fs::path outPath = root / resName / rel;
+            std::error_code ec;
+            fs::create_directories(outPath.parent_path(), ec);
+            std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+            if (ofs.is_open()) ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+    }
+    // Update resources_manifest.json on disk so later inspections stay consistent
+    fs::path manifestPath = root / "resources_manifest.json";
+    nlohmann::json arr = nlohmann::json::array();
+    if (fs::exists(manifestPath)) {
+        std::ifstream ifs(manifestPath);
+        nlohmann::json existing = nlohmann::json::parse(ifs, nullptr, false);
+        if (existing.is_array()) arr = std::move(existing);
+    }
+    bool replaced = false;
+    for (auto& item : arr) {
+        if (item.is_object() && item.value("name", "") == resName) {
+            item = resObj;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) arr.push_back(resObj);
+    std::ofstream mfs(manifestPath, std::ios::binary | std::ios::trunc);
+    if (mfs.is_open()) mfs << arr.dump(2);
+}
+
+} // namespace
 
 ClientNetwork::ClientNetwork(GTAIVAdapter& adapter) : adapter_(adapter), lua_(adapter) {
     adapter_.SetChatSubmitCallback([this](const std::string& text) {
@@ -861,6 +951,21 @@ void ClientNetwork::ProcessIncoming(uint64_t nowMs) {
             if (r.Ok()) {
                 localRoutingBucket_.store(bucket);
             }
+        } else if (type == PacketType::ResourceCtrl) {
+            uint8_t op = r.ReadU8();
+            std::string resName = r.ReadString(64);
+            uint16_t httpPort = r.ReadU16();
+            std::string manifestJson = r.ReadString(1100);
+            if (r.Ok() && !resName.empty()) {
+                if (op == 1 && !cacheDir_.empty() && httpPort > 0 && !manifestJson.empty()) {
+                    std::string epHost = serverEp_.ToString();
+                    size_t colon = epHost.find(':');
+                    if (colon != std::string::npos) epHost.resize(colon);
+                    SyncHotReloadFiles(epHost, httpPort, cacheDir_, resName, manifestJson);
+                }
+                std::lock_guard<std::mutex> qlk(luaQueueMutex_);
+                pendingResourceCtrls_.push_back({op, std::move(resName), std::move(manifestJson)});
+            }
         } else if (type == PacketType::Disconnect) {
             std::string reason = r.ReadString(128);
             connected_.store(false);
@@ -1101,6 +1206,7 @@ void ClientNetwork::TickLuaOnGameThread() {
     std::vector<PendingNetEvent> events;
     std::vector<PendingStateBag> bagUpdates;
     std::vector<PendingWorldMotion> worldMotions;
+    std::vector<PendingResourceCtrl> resCtrls;
     std::vector<std::string> cmds;
     {
         std::lock_guard<std::mutex> qlk(luaQueueMutex_);
@@ -1115,6 +1221,7 @@ void ClientNetwork::TickLuaOnGameThread() {
         events.swap(pendingNetEvents_);
         bagUpdates.swap(pendingStateBags_);
         worldMotions.swap(pendingWorldMotions_);
+        resCtrls.swap(pendingResourceCtrls_);
         cmds.swap(pendingClientCommands_);
     }
 
@@ -1126,6 +1233,13 @@ void ClientNetwork::TickLuaOnGameThread() {
     if (doLoad) {
         lua_.SetLocalPlayerInfo(pid, pname);
         lua_.LoadDownloadedResources(cacheDir_);
+    }
+    for (const auto& rc : resCtrls) {
+        if (rc.op == 0) {
+            lua_.StopClientResource(rc.resName);
+        } else if (rc.op == 1) {
+            lua_.ReloadClientResource(cacheDir_, rc.resName, rc.manifestJson);
+        }
     }
     for (const auto& sb : bagUpdates) {
         lua_.DispatchStateBagChange(sb.bagName, sb.key, sb.valJson, sb.replicated);

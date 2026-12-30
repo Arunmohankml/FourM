@@ -17,3 +17,28 @@ CreateThread(function()
         -- Periodic server heartbeat log available to admin scripts
     end
 end)
+
+-- Use the base server's existing named admin list.
+local trainerAdmins = {}
+local cfg = io.open("server.cfg", "r")
+if cfg then
+    for line in cfg:lines() do
+        local name, level = line:match('^%s*add_admin%s+"([^"]+)"%s+(%d+)')
+        if name and tonumber(level) > 0 then trainerAdmins[name:lower()] = true end
+    end
+    cfg:close()
+end
+local function trainerAllowed(id)
+    local name = GetPlayerName(id)
+    return name and trainerAdmins[name:lower()]
+end
+RegisterNetEvent("trainer:requestAccess")
+AddEventHandler("trainer:requestAccess",function()
+    TriggerClientEvent("updAdmin",source,trainerAllowed(source) and 1 or 0)
+end)
+RegisterNetEvent("sv_changeWeathers")
+AddEventHandler("sv_changeWeathers",function(weather)
+    if trainerAllowed(source) and type(weather)=="number" and weather%1==0 and weather>=0 and weather<=10 then
+        SetWeather(weather)
+    end
+end)

@@ -270,6 +270,7 @@ public:
 
     const NetEntity* Find(uint32_t netId) const;
     NetEntity* FindMutable(uint32_t netId);
+    bool IsEntityRelevantToClient(uint16_t clientId, uint32_t netId) const;
     size_t EntityCount() const { return entities_.size(); }
     size_t ClientRelevanceCount(uint16_t clientId) const;
     const ReplicationMetrics& Metrics() const { return metrics_; }
@@ -284,6 +285,9 @@ private:
     ReplicationConfig cfg_;
     SpatialGrid grid_{100.0f};
     std::unordered_map<uint32_t, NetEntity> entities_;
+    struct AdmissionBudget { uint64_t nextRefill = 0; unsigned remaining = 0; };
+    std::unordered_map<uint16_t, AdmissionBudget> admissions_;
+    std::vector<std::pair<float,uint32_t>> admissionCandidates_;
     std::unordered_map<uint16_t, std::unordered_map<uint32_t, ClientEntityBaseline>> clientBaselines_;
     std::vector<uint32_t> queryScratch_;
     ReplicationMetrics metrics_;

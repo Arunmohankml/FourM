@@ -152,6 +152,13 @@ inline bool ValidAnimLabel(const std::string& label) {
         label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@_- ") == std::string::npos;
 }
 
+enum PlayerAnimFlags : uint16_t {
+    PAF_NONE       = 0,
+    PAF_UPPER_BODY = 1 << 0, // Upper-body / secondary layer blend (walk/run while drinking, calling, cuffing, pointing)
+    PAF_LOOP       = 1 << 1,
+    PAF_HOLD_LAST  = 1 << 2,
+};
+
 struct PlayerStateSnapshot {
     uint16_t playerId = INVALID_PLAYER_ID;
     uint32_t timestampMs = 0;
@@ -173,6 +180,10 @@ struct PlayerStateSnapshot {
     uint16_t clipAmmo = 0xffff; // unknown on legacy peers
     uint8_t extraFlags = PEF_NONE;
     PlayerAppearance appearance{};
+    float animBlendIn = 8.0f;
+    float animSpeed = 1.0f;
+    uint16_t animFlags = PAF_NONE;
+    float animStartPhase = 0.0f;
     std::string scriptGroup, scriptAnim;
 };
 

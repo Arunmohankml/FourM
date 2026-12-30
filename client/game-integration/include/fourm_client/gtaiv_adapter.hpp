@@ -46,6 +46,8 @@ public:
     static uint32_t GetLastNativeHash();
     static bool IsInsideSehGuard();
     static void RecordNativeTrace(uint32_t hash);
+    static void SetCurrentLuaResource(const char* name);
+    static const char* GetCurrentLuaResource();
 
     GameVersion GetGameVersion() const override { return version_; }
     std::string GetGameVersionString() const override;
@@ -127,7 +129,10 @@ public:
     bool IsLauncherFrameLoaded() const { return launcherFrameLoaded_.load(); }
     static bool GetEmbeddedLogoPng(std::vector<uint8_t>& out);
     uint32_t GetLocalPedHandle() const;
-    void ObserveScriptAnimation(uint32_t ped, const char* group, const char* name);
+    void ObserveScriptAnimation(uint32_t ped, const char* group, const char* name,
+                                float blendIn = 8.0f, float speed = 1.0f,
+                                uint16_t animFlags = 0, float startPhase = 0.0f);
+    std::vector<uint16_t> ActiveRemoteIds();
     bool IsRemotePlayerActive(uint16_t serverId) const;
     uint32_t GetRemotePedHandle(uint16_t serverId) const;
     std::string GetRemotePlayerName(uint16_t serverId) const;
@@ -153,6 +158,7 @@ public:
     void AttachDuiToVehicle(uint32_t duiId, uint32_t carHandle, const Vec3& offset, float wMeters, float hMeters, const Vec3& rotDeg, float alpha = 1.0f);
     void DetachDui(uint32_t duiId);
     void RemoveDuiVisual(uint32_t duiId);
+    void DeleteScriptEntity(uint8_t kind /*0=car,1=ped,2=obj,3=blip*/, uint32_t handle);
     void ClearDuiVisuals();
 
     bool IsInputCaptured() const { return chatOpen_ || consoleOpen_; }
@@ -383,6 +389,10 @@ private:
     // Cached local state read safely on the game thread for the network thread
     ActionCapture actions_;
     std::string scriptGroup_, scriptAnim_;
+    float scriptBlendIn_ = 8.0f;
+    float scriptSpeed_ = 1.0f;
+    uint16_t scriptAnimFlags_ = 0;
+    float scriptStartPhase_ = 0.0f;
     PlayerStateSnapshot cachedLocalState_{};
     bool hasCachedLocalState_ = false;
     uint64_t lastLocalSampleMs_ = 0;

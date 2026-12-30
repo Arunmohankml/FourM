@@ -1209,6 +1209,9 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
     if (ok) {
         Logger::Log(LogLevel::Info, "Resource", "Started resource '" + name + "' (" + std::to_string(m.streamedEntries.size()) + " client/stream files)");
         DispatchServerEvent("onResourceStart", INVALID_PLAYER_ID, "[\"" + name + "\"]");
+        if (runtimeHotReload_) {
+            server_.BroadcastResourceControl(1, name);
+        }
     }
     return ok;
 }
@@ -1240,6 +1243,9 @@ bool ResourceManager::StopResource(const std::string& name) {
     }
     it->second.loaded = false;
     Logger::Log(LogLevel::Info, "Resource", "Stopped resource '" + name + "'");
+    if (runtimeHotReload_) {
+        server_.BroadcastResourceControl(0, name);
+    }
     return true;
 }
 
@@ -1445,6 +1451,28 @@ std::string ResourceManager::BuildResourcesJson() const {
         });
     }
     return arr.dump();
+}
+
+std::string ResourceManager::BuildSingleResourceJson(const std::string& name) const {
+    auto it = resources_.find(name);
+    if (it == resources_.end() || !it->second.loaded) return "{}";
+    const auto& m = it->second;
+    nlohmann::json files = nlohmann::json::array();
+    for (const auto& f : m.streamedEntries) {
+        files.push_back({
+            {"path", f.relativePath},
+            {"kind", f.kind},
+            {"dataType", f.dataType},
+            {"size", f.sizeBytes},
+            {"hash", f.fnv1a64}
+        });
+    }
+    nlohmann::json obj = {
+        {"name", name},
+        {"game", m.game},
+        {"files", files}
+    };
+    return obj.dump();
 }
 
 bool ResourceManager::ReadStreamedFile(const std::string& resourceName, const std::string& relPath, std::string& outBytes) const {

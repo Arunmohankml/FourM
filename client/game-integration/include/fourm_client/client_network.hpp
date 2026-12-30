@@ -87,10 +87,16 @@ private:
         float health = 100.0f;
         uint16_t flags = 0;
     };
+    struct PendingResourceCtrl {
+        uint8_t op = 0; // 0=stop, 1=start/reload
+        std::string resName;
+        std::string manifestJson;
+    };
     std::mutex luaQueueMutex_;
     std::vector<PendingNetEvent> pendingNetEvents_;
     std::vector<PendingStateBag> pendingStateBags_;
     std::vector<PendingWorldMotion> pendingWorldMotions_;
+    std::vector<PendingResourceCtrl> pendingResourceCtrls_;
     std::vector<std::string> pendingClientCommands_;
     std::atomic<uint32_t> localRoutingBucket_{0};
     bool pendingLoadResources_ = false;

@@ -38,7 +38,7 @@ static void LogExceptionRecord(const char* tag, PEXCEPTION_POINTERS ep) {
     char buf[512];
     std::snprintf(buf, sizeof(buf),
         "[%s] code=0x%08lX mod=%s+0x%08X addr=0x%08X (gtaBase=0x%08X rva=0x%08X, dllBase=0x%08X) "
-        "phase=%s lastNative=0x%08X "
+        "phase=%s lastNative=0x%08X resource=%s "
         "EAX=0x%08lX ECX=0x%08lX EDX=0x%08lX EBX=0x%08lX ESP=0x%08lX EBP=0x%08lX",
         tag, ep->ExceptionRecord->ExceptionCode, modName, static_cast<unsigned int>(addr - modBase),
         static_cast<unsigned int>(addr),
@@ -47,6 +47,7 @@ static void LogExceptionRecord(const char* tag, PEXCEPTION_POINTERS ep) {
         static_cast<unsigned int>(dllBase),
         fourm::client::GTAIVAdapter::GetCurrentSyncPhase(),
         fourm::client::GTAIVAdapter::GetLastNativeHash(),
+        fourm::client::GTAIVAdapter::GetCurrentLuaResource(),
         ep->ContextRecord->Eax, ep->ContextRecord->Ecx, ep->ContextRecord->Edx,
         ep->ContextRecord->Ebx, ep->ContextRecord->Esp, ep->ContextRecord->Ebp);
     ClientLog(buf);
@@ -102,10 +103,12 @@ static void WriteCrashMinidumpOnce(const char* tag, PEXCEPTION_POINTERS ep) {
             << "Module: " << modName << " (EIP=0x" << std::hex << addr << std::dec << ")\n"
             << "SyncPhase: " << fourm::client::GTAIVAdapter::GetCurrentSyncPhase() << "\n"
             << "LastNative: 0x" << std::hex << fourm::client::GTAIVAdapter::GetLastNativeHash() << std::dec << "\n"
+            << "ActiveResource: " << fourm::client::GTAIVAdapter::GetCurrentLuaResource() << "\n"
             << "Minidump: " << (dumped ? dmpName : "failed") << "\n\n";
     }
     ClientLog(std::string("[CrashDump] ") + (dumped ? dmpName : "minidump-failed") +
-              " phase=" + fourm::client::GTAIVAdapter::GetCurrentSyncPhase());
+              " phase=" + fourm::client::GTAIVAdapter::GetCurrentSyncPhase() +
+              " resource=" + fourm::client::GTAIVAdapter::GetCurrentLuaResource());
 }
 
 LONG CALLBACK FourMCrashVeh(PEXCEPTION_POINTERS ep) {

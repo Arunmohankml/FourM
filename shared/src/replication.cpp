@@ -85,7 +85,9 @@ uint16_t ComputePlayerDirtyMask(const PlayerStateSnapshot& prev, const PlayerSta
         m |= PSG_HEALTH;
     }
     if (prev.animGroupHash != cur.animGroupHash || prev.animNameHash != cur.animNameHash ||
-        prev.animPhase != cur.animPhase || prev.scriptGroup != cur.scriptGroup || prev.scriptAnim != cur.scriptAnim) {
+        prev.animPhase != cur.animPhase || prev.animFlags != cur.animFlags ||
+        ChangedF(prev.animSpeed, cur.animSpeed, 0.05f) ||
+        prev.scriptGroup != cur.scriptGroup || prev.scriptAnim != cur.scriptAnim) {
         m |= PSG_ANIMATION;
     }
     if (((prev.moveFlags ^ cur.moveFlags) & PMF_RAGDOLL) != 0) {
@@ -221,8 +223,8 @@ void WritePlayerDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
     w.WriteU16(st.playerId);
 
     if (dirtyMask & PSG_TRANSFORM) {
-        w.WriteVec3(st.position);
-        w.WriteF32(st.heading);
+        w.WriteVec3Fixed24(st.position, 0.001f);
+        w.WriteI16(static_cast<int16_t>(std::lround(std::clamp(st.heading / 0.02f, -32767.0f, 32767.0f))));
     }
     if (dirtyMask & (PSG_MOVEMENT | PSG_LOCOMOTION | PSG_COMBAT | PSG_HEALTH | PSG_RAGDOLL)) {
         w.WriteU16(st.moveFlags);
@@ -234,7 +236,7 @@ void WritePlayerDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
         w.WriteVec3Fixed16(st.velocity, 0.005f);
     }
     if (dirtyMask & PSG_COMBAT) {
-        w.WriteVec3(st.aimTarget);
+        w.WriteVec3Fixed24(st.aimTarget, 0.001f);
     }
     if (dirtyMask & PSG_WEAPONS) {
         w.WriteU32(st.weaponHash);
@@ -254,6 +256,10 @@ void WritePlayerDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
         if (hasScript) {
             w.WriteString(st.scriptGroup, 63);
             w.WriteString(st.scriptAnim, 63);
+            w.WriteU16(st.animFlags);
+            w.WriteU8(static_cast<uint8_t>(std::lround(std::clamp(st.animBlendIn, 0.0f, 25.5f) * 10.0f)));
+            w.WriteU8(static_cast<uint8_t>(std::lround(std::clamp(st.animSpeed, 0.0f, 25.5f) * 10.0f)));
+            w.WriteU16(static_cast<uint16_t>(std::lround(std::clamp(st.animStartPhase, 0.0f, 1.0f) * 65535.0f)));
         }
     }
     if (dirtyMask & PSG_VEHICLE_OCC) {
@@ -282,8 +288,8 @@ bool ReadPlayerDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
     inOut.playerId = r.ReadU16();
 
     if (dirtyMask & PSG_TRANSFORM) {
-        inOut.position = r.ReadVec3();
-        inOut.heading = r.ReadF32();
+        inOut.position = r.ReadVec3Fixed24(0.001f);
+        inOut.heading = static_cast<float>(r.ReadI16()) * 0.02f;
     }
     if (dirtyMask & (PSG_MOVEMENT | PSG_LOCOMOTION | PSG_COMBAT | PSG_HEALTH | PSG_RAGDOLL)) {
         inOut.moveFlags = r.ReadU16();
@@ -295,7 +301,7 @@ bool ReadPlayerDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
         inOut.velocity = r.ReadVec3Fixed16(0.005f);
     }
     if (dirtyMask & PSG_COMBAT) {
-        inOut.aimTarget = r.ReadVec3();
+        inOut.aimTarget = r.ReadVec3Fixed24(0.001f);
     }
     if (dirtyMask & PSG_WEAPONS) {
         inOut.weaponHash = r.ReadU32();
@@ -314,10 +320,18 @@ bool ReadPlayerDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
         if (hasScript) {
             inOut.scriptGroup = r.ReadString(63);
             inOut.scriptAnim = r.ReadString(63);
+            inOut.animFlags = r.ReadU16();
+            inOut.animBlendIn = static_cast<float>(r.ReadU8()) * 0.1f;
+            inOut.animSpeed = static_cast<float>(r.ReadU8()) * 0.1f;
+            inOut.animStartPhase = static_cast<float>(r.ReadU16()) / 65535.0f;
             if (!ValidAnimLabel(inOut.scriptGroup) || !ValidAnimLabel(inOut.scriptAnim)) return false;
         } else {
             inOut.scriptGroup.clear();
             inOut.scriptAnim.clear();
+            inOut.animFlags = PAF_NONE;
+            inOut.animBlendIn = 8.0f;
+            inOut.animSpeed = 1.0f;
+            inOut.animStartPhase = 0.0f;
         }
     }
     if (dirtyMask & PSG_VEHICLE_OCC) {
@@ -346,7 +360,7 @@ void WriteVehicleDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uin
     w.WriteU32(st.entityId);
 
     if (dirtyMask & VSG_TRANSFORM) {
-        w.WriteVec3(st.position);
+        w.WriteVec3Fixed24(st.position, 0.001f);
         w.WriteVec3Fixed16(st.rotation, 0.02f);
         w.WriteQuatCompressed(st.quaternion);
     }
@@ -420,7 +434,7 @@ bool ReadVehicleDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, ui
     inOut.entityId = r.ReadU32();
 
     if (dirtyMask & VSG_TRANSFORM) {
-        inOut.position = r.ReadVec3();
+        inOut.position = r.ReadVec3Fixed24(0.001f);
         inOut.rotation = r.ReadVec3Fixed16(0.02f);
         inOut.quaternion = r.ReadQuatCompressed();
     }
@@ -491,7 +505,7 @@ void WritePedDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint32_
     w.WriteU32(st.entityId);
 
     if (dirtyMask & NSG_TRANSFORM) {
-        w.WriteVec3(st.position);
+        w.WriteVec3Fixed24(st.position, 0.001f);
         w.WriteI16(static_cast<int16_t>(std::lround(std::clamp(st.heading / 0.02f, -32767.0f, 32767.0f))));
     }
     if (dirtyMask & NSG_MOVEMENT) {
@@ -535,7 +549,7 @@ bool ReadPedDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uint32
     inOut.authorityEpoch = authorityEpoch;
 
     if (dirtyMask & NSG_TRANSFORM) {
-        inOut.position = r.ReadVec3();
+        inOut.position = r.ReadVec3Fixed24(0.001f);
         inOut.heading = static_cast<float>(r.ReadI16()) * 0.02f;
     }
     if (dirtyMask & NSG_MOVEMENT) {
@@ -578,13 +592,13 @@ void WriteObjectDelta(ByteWriter& w, uint32_t netId, uint32_t stateVersion, uint
     w.WriteU32(st.entityId);
 
     if (dirtyMask & OSG_TRANSFORM) {
-        w.WriteVec3(st.position);
-        w.WriteVec3(st.rotation);
-        w.WriteQuat(st.quaternion);
+        w.WriteVec3Fixed24(st.position, 0.001f);
+        w.WriteVec3Fixed16(st.rotation, 0.02f);
+        w.WriteQuatCompressed(st.quaternion);
     }
     if (dirtyMask & OSG_PHYSICS) {
-        w.WriteVec3(st.velocity);
-        w.WriteVec3(st.angularVelocity);
+        w.WriteVec3Fixed16(st.velocity, 0.005f);
+        w.WriteVec3Fixed16(st.angularVelocity, 0.002f);
         w.WriteU8(st.dynamicFlags);
     }
     if (dirtyMask & OSG_STATE) {
@@ -608,13 +622,13 @@ bool ReadObjectDelta(ByteReader& r, uint32_t& netId, uint32_t& stateVersion, uin
     inOut.authorityEpoch = authorityEpoch;
 
     if (dirtyMask & OSG_TRANSFORM) {
-        inOut.position = r.ReadVec3();
-        inOut.rotation = r.ReadVec3();
-        inOut.quaternion = r.ReadQuat();
+        inOut.position = r.ReadVec3Fixed24(0.001f);
+        inOut.rotation = r.ReadVec3Fixed16(0.02f);
+        inOut.quaternion = r.ReadQuatCompressed();
     }
     if (dirtyMask & OSG_PHYSICS) {
-        inOut.velocity = r.ReadVec3();
-        inOut.angularVelocity = r.ReadVec3();
+        inOut.velocity = r.ReadVec3Fixed16(0.005f);
+        inOut.angularVelocity = r.ReadVec3Fixed16(0.002f);
         inOut.dynamicFlags = r.ReadU8();
     }
     if (dirtyMask & OSG_STATE) {
@@ -1014,6 +1028,16 @@ uint32_t ReplicationWorld::GetEntityRoutingBucket(uint32_t netId) const {
     return (it != entities_.end()) ? it->second.routingBucket : 0;
 }
 
+bool ReplicationWorld::IsEntityRelevantToClient(uint16_t clientId, uint32_t netId) const {
+    const NetEntity* obs = Find(PlayerNetId(clientId));
+    const NetEntity* e = Find(netId);
+    if (!obs || !e || e->routingBucket != obs->routingBucket) return false;
+    auto cit = clientBaselines_.find(clientId);
+    if (cit != clientBaselines_.end() && cit->second.count(netId) > 0) return true;
+    const float r = StreamInDist(e->type);
+    return (e->Position() - obs->Position()).LengthSq() <= r * r;
+}
+
 uint16_t ReplicationWorld::FindBestOwner(const NetEntity& e, uint16_t excludePlayerId) const {
     const Vec3 pos = e.Position();
     const float maxRangeSq = StreamInDist(e.type) * StreamInDist(e.type);
@@ -1098,6 +1122,7 @@ void ReplicationWorld::AddClient(uint16_t clientId) {
 
 void ReplicationWorld::RemoveClient(uint16_t clientId) {
     clientBaselines_.erase(clientId);
+    admissions_.erase(clientId);
 }
 
 void ReplicationWorld::AckClientBaseline(uint16_t clientId, uint32_t netId, uint32_t ackedVersion) {
@@ -1193,6 +1218,29 @@ void ReplicationWorld::BuildClientSync(uint16_t clientId, uint64_t nowMs, SyncOu
                                       cfg_.pedStreamInDist, cfg_.objectStreamInDist});
     grid_.QueryRadius(obsPos, maxRadius, queryScratch_);
 
+    // Spread initial model and ped creation over time for each observer.
+    auto& budget = admissions_[clientId];
+    if (nowMs >= budget.nextRefill) {
+        budget.remaining = 4;
+        budget.nextRefill = nowMs + 100;
+    }
+    admissionCandidates_.clear();
+    if (budget.remaining) {
+        for (auto nid : queryScratch_) {
+            if (baselines.count(nid) || nid == observer->netId) continue;
+            auto* e = Find(nid);
+            if (!e || e->routingBucket != observer->routingBucket) continue;
+            float distance = (e->Position()-obsPos).LengthSq();
+            float radius = StreamInDist(e->type);
+            if (distance <= radius*radius) admissionCandidates_.emplace_back(distance,nid);
+        }
+        if (admissionCandidates_.size() > budget.remaining) {
+            auto cutoff = admissionCandidates_.begin() + budget.remaining;
+            std::nth_element(admissionCandidates_.begin(),cutoff,admissionCandidates_.end());
+            admissionCandidates_.resize(budget.remaining);
+        }
+    }
+
     for (uint32_t nid : queryScratch_) {
         const NetEntity* e = Find(nid);
         if (!e) continue;
@@ -1204,6 +1252,9 @@ void ReplicationWorld::BuildClientSync(uint16_t clientId, uint64_t nowMs, SyncOu
         if (bit == baselines.end()) {
             const float inDist = StreamInDist(e->type);
             if (d2 > inDist * inDist) continue;
+            if (!budget.remaining || std::find(admissionCandidates_.begin(), admissionCandidates_.end(),
+                    std::make_pair(d2,nid)) == admissionCandidates_.end()) continue;
+            --budget.remaining;
             // Stream-in: emit reliable CloneCreate with full state
             ClientEntityBaseline b{};
             b.netId = nid;

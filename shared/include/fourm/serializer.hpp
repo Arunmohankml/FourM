@@ -41,6 +41,23 @@ public:
         WriteI16(qaxis(v.z));
     }
 
+    // 24-bit signed fixed-point per axis (9 bytes total): 1mm precision across +-8388m
+    void WriteVec3Fixed24(const Vec3& v, float scale = 0.001f) {
+        auto q24 = [&](float val) {
+            int32_t iv = 0;
+            if (std::isfinite(val) && scale > 0.0f) {
+                iv = static_cast<int32_t>(std::lround(std::clamp(val / scale, -8388607.0f, 8388607.0f)));
+            }
+            uint32_t u = static_cast<uint32_t>(iv);
+            WriteU8(static_cast<uint8_t>(u & 0xFFu));
+            WriteU8(static_cast<uint8_t>((u >> 8) & 0xFFu));
+            WriteU8(static_cast<uint8_t>((u >> 16) & 0xFFu));
+        };
+        q24(v.x);
+        q24(v.y);
+        q24(v.z);
+    }
+
     void WriteQuat(const Quat& q) {
         WriteF32(q.x);
         WriteF32(q.y);
@@ -102,9 +119,13 @@ public:
             WriteU16(st.animPhase);
             WriteU16(st.clipAmmo);
             if (!st.scriptAnim.empty() && ValidAnimLabel(st.scriptGroup) && ValidAnimLabel(st.scriptAnim)) {
-                WriteU32(0x314d4e41); // ANM1 script animation identifiers
+                WriteU32(0x314d4e41); // ANM1 script animation identifiers + blending/speed/flags metadata
                 WriteString(st.scriptGroup, 63);
                 WriteString(st.scriptAnim, 63);
+                WriteU16(st.animFlags);
+                WriteU8(static_cast<uint8_t>(std::lround(std::clamp(st.animBlendIn, 0.0f, 25.5f) * 10.0f)));
+                WriteU8(static_cast<uint8_t>(std::lround(std::clamp(st.animSpeed, 0.0f, 25.5f) * 10.0f)));
+                WriteU16(static_cast<uint16_t>(std::lround(std::clamp(st.animStartPhase, 0.0f, 1.0f) * 65535.0f)));
             }
         }
         if (st.extraFlags != PEF_NONE || st.appearance.hash != 0) {
@@ -237,6 +258,20 @@ public:
         };
     }
 
+    Vec3 ReadVec3Fixed24(float scale = 0.001f) {
+        auto r24 = [&]() -> float {
+            uint32_t b0 = ReadU8();
+            uint32_t b1 = ReadU8();
+            uint32_t b2 = ReadU8();
+            uint32_t u = b0 | (b1 << 8) | (b2 << 16);
+            if (u & 0x00800000u) u |= 0xFF000000u;
+            int32_t iv = static_cast<int32_t>(u);
+            return static_cast<float>(iv) * scale;
+        };
+        float x = r24(), y = r24(), z = r24();
+        return {x, y, z};
+    }
+
     Quat ReadQuat() {
         Quat q;
         q.x = ReadF32();
@@ -307,6 +342,16 @@ public:
                         st.scriptGroup = ReadString(63);
                         st.scriptAnim = ReadString(63);
                         if (!ValidAnimLabel(st.scriptGroup) || !ValidAnimLabel(st.scriptAnim)) ok_ = false;
+                        if (ok_ && Remaining() >= 6) {
+                            uint32_t nextMarker = 0;
+                            if (Remaining() >= 4) std::memcpy(&nextMarker, data_ + pos_, 4);
+                            if (nextMarker != 0x31525041) {
+                                st.animFlags = ReadU16();
+                                st.animBlendIn = static_cast<float>(ReadU8()) * 0.1f;
+                                st.animSpeed = static_cast<float>(ReadU8()) * 0.1f;
+                                st.animStartPhase = static_cast<float>(ReadU16()) / 65535.0f;
+                            }
+                        }
                     }
                 }
             }

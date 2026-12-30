@@ -41,6 +41,25 @@ struct ConnectedPlayer {
     bool dropping = false;
     int loginResult = 0;
     uint64_t nextLoginMs = 0;
+
+    struct PlayerHistSample {
+        uint64_t serverMs = 0;
+        Vec3 position{};
+        Vec3 velocity{};
+        uint16_t moveFlags = 0;
+    };
+    static constexpr size_t HIT_HISTORY_SIZE = 32;
+    PlayerHistSample hitHistory[HIT_HISTORY_SIZE]{};
+    size_t hitHistoryHead = 0;
+    size_t hitHistoryCount = 0;
+
+    struct RecentShot {
+        uint64_t serverMs = 0;
+        Vec3 muzzle{};
+        Vec3 target{};
+        uint32_t weaponHash = 0;
+    };
+    std::vector<RecentShot> recentShots;
 };
 
 class Server {
@@ -105,12 +124,17 @@ public:
     void SyncWorldTrafficState(uint32_t worldId, uint16_t ownerId, uint32_t modelHash, const Vec3& pos, float heading,
                                float pitch, float roll, const Vec3& vel, float health, uint16_t flags, uint16_t epoch);
     void RemoveWorldEntity(const std::string& kind, uint32_t worldId);
+    void BroadcastResourceControl(uint8_t op, const std::string& resName);
+    bool SamplePlayerHistoryPos(uint16_t playerId, uint64_t targetMs, Vec3& outPos) const;
 
 private:
     std::future<int> loginWork_;
     uint16_t loginPlayer_ = INVALID_PLAYER_ID;
     bool loginRequired_ = false;
     void WriteWorldState(ByteWriter& writer, uint64_t now) const;
+    static void RecordPlayerSample(ConnectedPlayer& p, uint64_t nowMs);
+    static bool SamplePlayerAtTime(const ConnectedPlayer& p, uint64_t targetMs, Vec3& outPos);
+    static float DistancePointToSegmentSq(const Vec3& pt, const Vec3& a, const Vec3& b);
     void PublishOwner(VehicleStateSnapshot& vehicle);
     void ReleaseSeat(ConnectedPlayer& player); // Requires mutex_.
     void Activate(uint16_t id, const std::string& name);

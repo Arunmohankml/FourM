@@ -41,6 +41,7 @@ enum class PacketType : uint8_t {
     BaselineReq      = 46,
     StateBagUpdate   = 47,
     RoutingBucket    = 48,
+    ResourceCtrl     = 49,
 };
 
 enum PacketFlags : uint8_t {

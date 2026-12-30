@@ -142,6 +142,7 @@ bool Server::Start() {
 
     startTimeMs_ = UdpSocket::NowMs();
     worldClockMs_ = startTimeMs_;
+    resources_.SetRuntimeHotReloadEnabled(true);
     running_.store(true);
     Logger::Log(LogLevel::Info, "Server", "FourMServer '" + cfg_.hostname + "' listening on UDP/TCP :" + std::to_string(cfg_.port) + " (maxClients=" + std::to_string(cfg_.maxClients) + ")");
     return true;
@@ -317,6 +318,35 @@ void Server::Tick() {
             repWorld_.BuildClientSync(id, nowMs, repOut);
             for (const auto& c : repOut.reliableCreates) {
                 SendReliableTo(p, PacketType::CloneCreate, c);
+                if (c.size() >= 5) {
+                    uint32_t createdNid = 0;
+                    std::memcpy(&createdNid, c.data() + 1, 4);
+                    auto bagIt = stateBags_.find("entity:" + std::to_string(createdNid));
+                    if (bagIt != stateBags_.end()) {
+                        for (const auto& [k, v] : bagIt->second) {
+                            ByteWriter sb;
+                            sb.WriteString(bagIt->first, 64);
+                            sb.WriteString(k, 64);
+                            sb.WriteString(v, 2048);
+                            sb.WriteU8(1);
+                            SendReliableTo(p, PacketType::StateBagUpdate, sb.Data());
+                        }
+                    }
+                    if (c[0] == static_cast<uint8_t>(NetEntityType::Player)) {
+                        uint16_t createdPid = static_cast<uint16_t>(createdNid & 0xFFFFu);
+                        auto pBagIt = stateBags_.find("player:" + std::to_string(createdPid));
+                        if (pBagIt != stateBags_.end()) {
+                            for (const auto& [k, v] : pBagIt->second) {
+                                ByteWriter sb;
+                                sb.WriteString(pBagIt->first, 64);
+                                sb.WriteString(k, 64);
+                                sb.WriteString(v, 2048);
+                                sb.WriteU8(1);
+                                SendReliableTo(p, PacketType::StateBagUpdate, sb.Data());
+                            }
+                        }
+                    }
+                }
             }
             for (const auto& r : repOut.reliableRemoves) {
                 SendReliableTo(p, PacketType::CloneRemove, r);
@@ -531,8 +561,17 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                     SendReliableTo(it->second, PacketType::VehicleCreate, vw.Data());
                 }
 
-                // Send initial replicated State Bags snapshot
+                // Send initial replicated State Bags snapshot ("global" + matching-bucket "player:")
+                // ("entity:" bags stream dynamically via SpatialGrid on CloneCreate)
                 for (const auto& [bagName, kvMap] : stateBags_) {
+                    if (bagName.rfind("entity:", 0) == 0) continue;
+                    if (bagName.rfind("player:", 0) == 0) {
+                        try {
+                            uint16_t bPid = static_cast<uint16_t>(std::stoul(bagName.substr(7)));
+                            auto bIt = players_.find(bPid);
+                            if (bIt != players_.end() && bIt->second.routingBucket != it->second.routingBucket) continue;
+                        } catch (...) { continue; }
+                    }
                     for (const auto& [key, valJson] : kvMap) {
                         ByteWriter sb;
                         sb.WriteString(bagName, 64);
@@ -663,6 +702,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
             st.vehicleId = it->second.state.vehicleId;
             st.seatIndex = it->second.state.seatIndex;
             it->second.state = st;
+            RecordPlayerSample(it->second, nowMs);
             pName = it->second.name;
             repWorld_.UpsertPlayer(senderId, st, nowMs);
 
@@ -709,6 +749,7 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 if (st.vehicleId == INVALID_ENTITY_ID) st.moveFlags &= ~PMF_IN_VEHICLE;
                 else st.moveFlags |= PMF_IN_VEHICLE;
                 it->second.state = st;
+                RecordPlayerSample(it->second, nowMs);
                 uint16_t dirty = PSG_NONE;
                 repWorld_.ApplyPlayerUpdate(senderId, st, nowMs, dirty);
             }
@@ -976,6 +1017,11 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
         uint32_t weaponHash = r.ReadU32();
         if (!r.Ok() || !IsFiniteVec3(muzzle) || !IsFiniteVec3(target) || !weaponHash ||
             (target-muzzle).Length() > 2000.f) return;
+        ByteWriter w;
+        w.WriteU16(senderId);
+        w.WriteVec3(muzzle);
+        w.WriteVec3(target);
+        w.WriteU32(weaponHash);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = players_.find(senderId);
@@ -984,14 +1030,16 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
             if (!p.spawned || p.state.health <= 0 || (p.state.moveFlags & PMF_DEAD) ||
                 (p.state.position-muzzle).Length() > 12.f || nowMs-p.lastShotMs < 25) return;
             p.lastShotMs = nowMs;
+            std::erase_if(p.recentShots, [&](const ConnectedPlayer::RecentShot& s) {
+                return nowMs > s.serverMs + 600;
+            });
+            p.recentShots.push_back({nowMs, muzzle, target, weaponHash});
+            for (auto& [oid, op] : players_) {
+                if (oid != senderId && op.routingBucket == p.routingBucket) {
+                    SendReliableTo(op, PacketType::WeaponFire, w.Data());
+                }
+            }
         }
-
-        ByteWriter w;
-        w.WriteU16(senderId);
-        w.WriteVec3(muzzle);
-        w.WriteVec3(target);
-        w.WriteU32(weaponHash);
-        BroadcastReliable(PacketType::WeaponFire, w.Data(), senderId);
         Logger::Log(LogLevel::Debug, "Combat", "WeaponFire player=" + std::to_string(senderId) + " weapon=" + std::to_string(weaponHash));
         return;
     }
@@ -1022,14 +1070,44 @@ void Server::HandlePacket(const Endpoint& src, const PacketHeader& hdr, const ui
                 const auto& sp = sIt->second;
                 const auto& vp = vIt->second;
                 if (sp.spawned && vp.spawned &&
+                    sp.routingBucket == vp.routingBucket &&
                     sp.state.health > 0.0f && !(sp.state.moveFlags & PMF_DEAD) &&
                     vp.state.health > 0.0f && !(vp.state.moveFlags & PMF_DEAD)) {
+                    uint64_t halfRtt = std::min<uint64_t>(500, sp.peer.GetRttMs() / 2);
+                    uint64_t evalMs = (nowMs > halfRtt) ? (nowMs - halfRtt) : 0;
+                    Vec3 spHist = sp.state.position;
+                    Vec3 vpHist = vp.state.position;
+                    SamplePlayerAtTime(sp, evalMs, spHist);
+                    SamplePlayerAtTime(vp, evalMs, vpHist);
+
                     float maxDist = (hitKind == 1) ? 6.5f : (hitKind == 3 ? 16.0f : 220.0f);
-                    float dSq = (sp.state.position - vp.state.position).LengthSq();
+                    float dSqNow = (sp.state.position - vp.state.position).LengthSq();
+                    float dSqHist = (spHist - vpHist).LengthSq();
+                    bool distOk = (dSqNow <= maxDist * maxDist) || (dSqHist <= maxDist * maxDist);
+
+                    bool rayOk = true;
+                    if (hitKind == 2 && !sp.recentShots.empty()) {
+                        rayOk = false;
+                        Vec3 vCenterNow = vp.state.position + Vec3{0.0f, 0.0f, 0.9f};
+                        Vec3 vCenterHist = vpHist + Vec3{0.0f, 0.0f, 0.9f};
+                        for (const auto& shot : sp.recentShots) {
+                            if (nowMs > shot.serverMs + 500) continue;
+                            float s1 = DistancePointToSegmentSq(vCenterHist, shot.muzzle, shot.target);
+                            float s2 = DistancePointToSegmentSq(vCenterNow, shot.muzzle, shot.target);
+                            if (std::min(s1, s2) <= 3.5f * 3.5f) {
+                                rayOk = true;
+                                break;
+                            }
+                        }
+                        if (!rayOk) {
+                            ++repWorld_.MutableMetrics().rejectedStaleUpdates;
+                        }
+                    }
+
                     uint32_t pairKey = (static_cast<uint32_t>(senderId) << 16) | victimId;
                     uint64_t minGapMs = (hitKind == 2) ? 60 : 220;
                     auto lastIt = lastImpactPairMs_.find(pairKey);
-                    if (dSq <= maxDist * maxDist && (lastIt == lastImpactPairMs_.end() || nowMs - lastIt->second >= minGapMs)) {
+                    if (distOk && rayOk && (lastIt == lastImpactPairMs_.end() || nowMs - lastIt->second >= minGapMs)) {
                         lastImpactPairMs_[pairKey] = nowMs;
                         ByteWriter fw;
                         fw.WriteU16(senderId);
@@ -1663,7 +1741,31 @@ void Server::SetStateBag(const std::string& bagName, const std::string& key, con
             sb.WriteString(key, 64);
             sb.WriteString(valJson.empty() ? "null" : valJson, 2048);
             sb.WriteU8(1);
+
+            bool isEntityBag = (bagName.rfind("entity:", 0) == 0);
+            bool isPlayerBag = (bagName.rfind("player:", 0) == 0);
+            uint32_t entityNid = INVALID_ENTITY_ID;
+            uint16_t bagPlayerId = INVALID_PLAYER_ID;
+            if (isEntityBag) {
+                try { entityNid = static_cast<uint32_t>(std::stoul(bagName.substr(7))); } catch (...) {}
+            } else if (isPlayerBag) {
+                try { bagPlayerId = static_cast<uint16_t>(std::stoul(bagName.substr(7))); } catch (...) {}
+            }
+
+            uint32_t pBucket = 0;
+            if (isPlayerBag) {
+                auto pit = players_.find(bagPlayerId);
+                if (pit != players_.end()) pBucket = pit->second.routingBucket;
+            }
+
             for (auto& [pid, p] : players_) {
+                if (isEntityBag && entityNid != INVALID_ENTITY_ID) {
+                    if (p.replication && !repWorld_.IsEntityRelevantToClient(pid, entityNid)) continue;
+                    if (!p.replication && repWorld_.Find(entityNid) &&
+                        repWorld_.GetEntityRoutingBucket(entityNid) != p.routingBucket) continue;
+                } else if (isPlayerBag && bagPlayerId != INVALID_PLAYER_ID) {
+                    if (pid != bagPlayerId && p.routingBucket != pBucket) continue;
+                }
                 SendReliableTo(p, PacketType::StateBagUpdate, sb.Data());
             }
         }
@@ -1733,6 +1835,77 @@ void Server::RemoveWorldEntity(const std::string& kind, uint32_t worldId) {
     } else if (kind == "ped") {
         repWorld_.RemoveEntity(ReplicationWorld::PedNetId(worldId));
     }
+}
+
+void Server::BroadcastResourceControl(uint8_t op, const std::string& resName) {
+    if (!running_.load() || resName.empty()) return;
+    std::string manifest = (op == 1) ? resources_.BuildSingleResourceJson(resName) : "{}";
+    ByteWriter w;
+    w.WriteU8(op);
+    w.WriteString(resName, 64);
+    w.WriteU16(cfg_.port);
+    w.WriteString(manifest, 1100);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [pid, p] : players_) {
+        SendReliableTo(p, PacketType::ResourceCtrl, w.Data());
+    }
+}
+
+void Server::RecordPlayerSample(ConnectedPlayer& p, uint64_t nowMs) {
+    auto& slot = p.hitHistory[p.hitHistoryHead];
+    slot.serverMs = nowMs;
+    slot.position = p.state.position;
+    slot.velocity = p.state.velocity;
+    slot.moveFlags = p.state.moveFlags;
+    p.hitHistoryHead = (p.hitHistoryHead + 1) % ConnectedPlayer::HIT_HISTORY_SIZE;
+    if (p.hitHistoryCount < ConnectedPlayer::HIT_HISTORY_SIZE) {
+        ++p.hitHistoryCount;
+    }
+}
+
+bool Server::SamplePlayerAtTime(const ConnectedPlayer& p, uint64_t targetMs, Vec3& outPos) {
+    if (p.hitHistoryCount == 0) return false;
+    const size_t n = p.hitHistoryCount;
+    const size_t oldestIdx = (p.hitHistoryHead + ConnectedPlayer::HIT_HISTORY_SIZE - n) % ConnectedPlayer::HIT_HISTORY_SIZE;
+    const auto& oldest = p.hitHistory[oldestIdx];
+    const auto& newest = p.hitHistory[(p.hitHistoryHead + ConnectedPlayer::HIT_HISTORY_SIZE - 1) % ConnectedPlayer::HIT_HISTORY_SIZE];
+    if (targetMs <= oldest.serverMs) {
+        outPos = oldest.position;
+        return true;
+    }
+    if (targetMs >= newest.serverMs) {
+        outPos = newest.position;
+        return true;
+    }
+    for (size_t i = 0; i + 1 < n; ++i) {
+        const auto& a = p.hitHistory[(oldestIdx + i) % ConnectedPlayer::HIT_HISTORY_SIZE];
+        const auto& b = p.hitHistory[(oldestIdx + i + 1) % ConnectedPlayer::HIT_HISTORY_SIZE];
+        if (targetMs >= a.serverMs && targetMs <= b.serverMs) {
+            uint64_t span = b.serverMs - a.serverMs;
+            float t = (span > 0) ? static_cast<float>(targetMs - a.serverMs) / static_cast<float>(span) : 0.0f;
+            outPos = Lerp(a.position, b.position, std::clamp(t, 0.0f, 1.0f));
+            return true;
+        }
+    }
+    outPos = newest.position;
+    return true;
+}
+
+float Server::DistancePointToSegmentSq(const Vec3& pt, const Vec3& a, const Vec3& b) {
+    Vec3 ab{b.x - a.x, b.y - a.y, b.z - a.z};
+    float lenSq = ab.LengthSq();
+    if (lenSq <= 1e-6f) return (pt - a).LengthSq();
+    float t = ((pt.x - a.x) * ab.x + (pt.y - a.y) * ab.y + (pt.z - a.z) * ab.z) / lenSq;
+    t = std::clamp(t, 0.0f, 1.0f);
+    Vec3 closest{a.x + ab.x * t, a.y + ab.y * t, a.z + ab.z * t};
+    return (pt - closest).LengthSq();
+}
+
+bool Server::SamplePlayerHistoryPos(uint16_t playerId, uint64_t targetMs, Vec3& outPos) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
+    auto it = players_.find(playerId);
+    if (it == players_.end()) return false;
+    return SamplePlayerAtTime(it->second, targetMs, outPos);
 }
 
 } // namespace fourm::server

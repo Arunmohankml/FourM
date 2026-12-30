@@ -564,12 +564,91 @@ int Lua_InvokeNative(lua_State* L) {
         return 0;
     }
 
+    // Track resource-owned native handles for clean live hot-reload/stop.
+    switch (hash) {
+    case 0x2F1D6843: // CREATE_CAR
+        if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
+            clr->TrackResourceEntity(0, static_cast<uint32_t>(outSlots[0].iBuf[0]));
+        }
+        break;
+    case 0x7F71342D: // DELETE_CAR
+        if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
+            clr->UntrackResourceEntity(0, static_cast<uint32_t>(outSlots[0].iBuf[0]));
+        } else if (argIdx > 0 && rawArgs[0] > 0) {
+            clr->UntrackResourceEntity(0, rawArgs[0]);
+        }
+        break;
+    case 0x4A673763: case 0x442B1C1D: case 0x2702274D: // CREATE_CHAR / CREATE_CHAR_INSIDE_CAR / CREATE_CHAR_AS_PASSENGER
+        if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
+            clr->TrackResourceEntity(1, static_cast<uint32_t>(outSlots[0].iBuf[0]));
+        }
+        break;
+    case 0x0E3B49BF: // DELETE_CHAR
+        if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
+            clr->UntrackResourceEntity(1, static_cast<uint32_t>(outSlots[0].iBuf[0]));
+        } else if (argIdx > 0 && rawArgs[0] > 0) {
+            clr->UntrackResourceEntity(1, rawArgs[0]);
+        }
+        break;
+    case 0x4DE152A0: case 0x75C51A26: // CREATE_OBJECT / CREATE_OBJECT_NO_OFFSET
+        if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
+            clr->TrackResourceEntity(2, static_cast<uint32_t>(outSlots[0].iBuf[0]));
+        }
+        break;
+    case 0x62FE6290: // DELETE_OBJECT
+        if (slotCount > 0 && outSlots[0].kind == MarkerKind::PtrInt && outSlots[0].iBuf[0] > 0) {
+            clr->UntrackResourceEntity(2, static_cast<uint32_t>(outSlots[0].iBuf[0]));
+        } else if (argIdx > 0 && rawArgs[0] > 0) {
+            clr->UntrackResourceEntity(2, rawArgs[0]);
+        }
+        break;
+    case 0x6D21564D: case 0x19A64C5D: case 0x7C671162: case 0x3E7D3074:
+    case 0x2C1B52CE: case 0x70CC1487: case 0x04F567FB: case 0x21804D1A: case 0x4CA708B9: // ADD_BLIP_*
+        if (slotCount > 0 && outSlots[slotCount - 1].kind == MarkerKind::PtrInt && outSlots[slotCount - 1].iBuf[0] > 0) {
+            clr->TrackResourceEntity(3, static_cast<uint32_t>(outSlots[slotCount - 1].iBuf[0]));
+        }
+        break;
+    case 0x7BBF3625: case 0x66385B6C: // REMOVE_BLIP
+        if (argIdx > 0 && rawArgs[0] > 0) {
+            clr->UntrackResourceEntity(3, rawArgs[0]);
+        }
+        break;
+    default:
+        break;
+    }
+
     // These tasks take the ped, clip name and animation dictionary first.
     switch (hash) {
     case 0x28EE78D8: case 0x52202E76: case 0x75533E74: case 0x30BA2716:
     case 0x02534709: case 0x273C2D35: case 0x34574B2A: case 0x1A122D03:
-        if (lua_type(L,3)==LUA_TSTRING && lua_type(L,4)==LUA_TSTRING)
-            clr->Adapter().ObserveScriptAnimation(rawArgs[0],lua_tostring(L,4),lua_tostring(L,3));
+        if (lua_type(L, 3) == LUA_TSTRING && lua_type(L, 4) == LUA_TSTRING) {
+            float blendIn = lua_isnumber(L, 5) ? static_cast<float>(lua_tonumber(L, 5)) : 8.0f;
+            float speed = 1.0f;
+            float startPhase = 0.0f;
+            uint16_t animFlags = PAF_NONE;
+            if (hash == 0x02534709 || hash == 0x273C2D35 || hash == 0x34574B2A) {
+                animFlags |= PAF_UPPER_BODY;
+            }
+            if (hash == 0x28EE78D8 || hash == 0x52202E76) {
+                if (lua_toboolean(L, 6) != 0 || (lua_isnumber(L, 6) && lua_tointeger(L, 6) != 0)) {
+                    animFlags |= PAF_LOOP;
+                }
+            } else if (hash == 0x75533E74 || hash == 0x1A122D03 || hash == 0x30BA2716) {
+                uint32_t rawFlags = lua_isnumber(L, 7) ? static_cast<uint32_t>(lua_tointeger(L, 7)) : 0;
+                if (rawFlags & 0x20u) animFlags |= PAF_UPPER_BODY;
+                if (rawFlags & 0x01u) animFlags |= PAF_LOOP;
+                if (rawFlags & 0x02u) animFlags |= PAF_HOLD_LAST;
+                if (hash == 0x1A122D03 && lua_isnumber(L, 8)) {
+                    startPhase = static_cast<float>(lua_tonumber(L, 8));
+                }
+            } else if (hash == 0x34574B2A || hash == 0x02534709 || hash == 0x273C2D35) {
+                if (lua_isnumber(L, 8) && lua_tointeger(L, 8) != 0) animFlags |= PAF_LOOP;
+                if (lua_isnumber(L, 9) && lua_tointeger(L, 9) != 0) animFlags |= PAF_HOLD_LAST;
+            }
+            clr->Adapter().ObserveScriptAnimation(
+                rawArgs[0], lua_tostring(L, 4), lua_tostring(L, 3),
+                blendIn, speed, animFlags, startPhase);
+        }
         break;
     }
     if (!lua_checkstack(L, static_cast<int>(slotCount * 3 + 4))) {
@@ -932,6 +1011,7 @@ int Lua_CreateDui(lua_State* L) {
     int w = static_cast<int>(luaL_optinteger(L, 2, 512));
     int h = static_cast<int>(luaL_optinteger(L, 3, 512));
     uint32_t id = clr->Nui().CreateDui(clr->CurrentResource(), url ? url : "", w, h);
+    if (id) clr->TrackResourceDui(id);
     lua_pushinteger(L, static_cast<lua_Integer>(id));
     return 1;
 }
@@ -948,6 +1028,7 @@ int Lua_DestroyDui(lua_State* L) {
     auto* clr = GetCLR(L);
     uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
     if (clr && id) {
+        clr->UntrackResourceDui(id);
         clr->Adapter().RemoveDuiVisual(id);
         clr->Nui().DestroyDui(id);
     }
@@ -1044,6 +1125,12 @@ int Lua_GetPlayers(lua_State* L) {
     if (clr) {
         lua_pushinteger(L, 0);
         lua_rawseti(L, -2, 1);
+        int index = 2;
+        for (auto id : clr->Adapter().ActiveRemoteIds()) {
+            if (id == clr->LocalPlayerId()) continue;
+            lua_pushinteger(L, id);
+            lua_rawseti(L, -2, index++);
+        }
     }
     return 1;
 }
@@ -1336,6 +1423,9 @@ void ClientLuaRuntime::Shutdown() {
     { std::lock_guard lock(nuiCbMutex_); pendingNuiCbs_.clear(); }
     eventHandlers_.clear();
     nuiCallbacks_.clear();
+    commands_.clear();
+    resHandles_.clear();
+    duiOwners_.clear();
     if (L_) {
         lua_close(L_);
         L_ = nullptr;
@@ -1421,7 +1511,9 @@ bool ClientLuaRuntime::CanSendNuiMessage(const std::string& resName) const {
 void ClientLuaRuntime::AddCommand(const std::string& cmdName, int ref) {
     std::string lower = cmdName;
     for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    commands_[lower] = ref;
+    auto prev = commands_.find(lower);
+    if (prev != commands_.end() && L_) luaL_unref(L_, LUA_REGISTRYINDEX, prev->second.ref);
+    commands_[lower] = {ref, currentResource_};
 }
 
 bool ClientLuaRuntime::ExecuteClientCommand(const std::string& cmdLine) {
@@ -1444,7 +1536,7 @@ bool ClientLuaRuntime::ExecuteClientCommand(const std::string& cmdLine) {
     std::string a;
     while (iss >> a) args.push_back(a);
 
-    lua_rawgeti(L_, LUA_REGISTRYINDEX, it->second);
+    lua_rawgeti(L_, LUA_REGISTRYINDEX, it->second.ref);
     lua_pushinteger(L_, static_cast<lua_Integer>(localPlayerId_));
     lua_newtable(L_);
     for (size_t i = 0; i < args.size(); ++i) {
@@ -1452,7 +1544,11 @@ bool ClientLuaRuntime::ExecuteClientCommand(const std::string& cmdLine) {
         lua_rawseti(L_, -2, static_cast<lua_Integer>(i + 1));
     }
     lua_pushlstring(L_, raw.data(), raw.size());
-    if (lua_pcall(L_, 3, 0, 0) != LUA_OK) {
+    std::string prevRes = currentResource_;
+    SetCurrentResource(it->second.owner);
+    int cmdStatus = lua_pcall(L_, 3, 0, 0);
+    SetCurrentResource(prevRes);
+    if (cmdStatus != LUA_OK) {
         const char* err = lua_tostring(L_, -1);
         GTAIVAdapter::Log(std::string("[CmdErr] ") + (err ? err : "error"));
         lua_pop(L_, 1);
@@ -1472,12 +1568,17 @@ void ClientLuaRuntime::QueueNuiCallback(const std::string& resource, const std::
 void ClientLuaRuntime::AddNuiCallback(const std::string& cbName, int ref) {
     std::string key = currentResource_ + "/" + cbName;
     auto previous = nuiCallbacks_.find(key);
-    if (previous != nuiCallbacks_.end()) luaL_unref(L_, LUA_REGISTRYINDEX, previous->second);
-    nuiCallbacks_[key] = ref;
+    if (previous != nuiCallbacks_.end() && L_) luaL_unref(L_, LUA_REGISTRYINDEX, previous->second.ref);
+    nuiCallbacks_[key] = {ref, currentResource_};
 }
 
 void ClientLuaRuntime::SendToServer(const std::string& name, const std::string& jsonArgs) {
     if (sendServerEvent_) sendServerEvent_(name, jsonArgs);
+}
+
+void ClientLuaRuntime::SetCurrentResource(const std::string& res) {
+    currentResource_ = res;
+    GTAIVAdapter::SetCurrentLuaResource(res.c_str());
 }
 
 void ClientLuaRuntime::SetLocalPlayerInfo(uint16_t id, const std::string& name) {
@@ -1530,6 +1631,264 @@ void ClientLuaRuntime::HideLauncherUi() {
     adapter_.SetNuiMouseActive(false);
 }
 
+void ClientLuaRuntime::TrackResourceEntity(uint8_t kind, uint32_t handle) {
+    if (!handle || currentResource_.empty()) return;
+    resHandles_[currentResource_].push_back({kind, handle});
+}
+
+void ClientLuaRuntime::UntrackResourceEntity(uint8_t kind, uint32_t handle) {
+    if (!handle) return;
+    for (auto& [res, list] : resHandles_) {
+        auto it = std::remove_if(list.begin(), list.end(), [&](const OwnedHandle& h) {
+            return h.kind == kind && h.handle == handle;
+        });
+        if (it != list.end()) {
+            list.erase(it, list.end());
+            break;
+        }
+    }
+}
+
+void ClientLuaRuntime::TrackResourceDui(uint32_t duiId) {
+    if (duiId && !currentResource_.empty()) duiOwners_[duiId] = currentResource_;
+}
+
+void ClientLuaRuntime::UntrackResourceDui(uint32_t duiId) {
+    duiOwners_.erase(duiId);
+}
+
+bool ClientLuaRuntime::ExecuteSingleResource(const std::string& resObjJson, const std::string& cacheDir,
+                                             int& scriptsRun, int& uiLoaded) {
+    if (!L_ || cacheDir.empty()) return false;
+    nlohmann::json resObj = nlohmann::json::parse(resObjJson, nullptr, false);
+    if (resObj.is_discarded() || !resObj.is_object()) return false;
+    std::string resName = resObj.value("name", "");
+    if (resName.empty() || !resObj.contains("files")) return false;
+    fs::path cacheRoot(cacheDir);
+
+    auto runInResEnv = [&](const std::string& filePath, int envRef) -> bool {
+        if (luaL_loadfile(L_, filePath.c_str()) != LUA_OK) {
+            const char* err = lua_tostring(L_, -1);
+            GTAIVAdapter::Log(std::string("[LuaErr] ") + (err ? err : "load error"));
+            lua_pop(L_, 1);
+            return false;
+        }
+        lua_rawgeti(L_, LUA_REGISTRYINDEX, envRef);
+        lua_setupvalue(L_, -2, 1); // Set _ENV for this chunk
+        if (lua_pcall(L_, 0, 0, 0) != LUA_OK) {
+            const char* err = lua_tostring(L_, -1);
+            GTAIVAdapter::Log(std::string("[LuaErr] ") + (err ? err : "runtime error"));
+            adapter_.PushChatMessage("LuaErr", err ? err : "Unknown error");
+            lua_pop(L_, 1);
+            return false;
+        }
+        return true;
+    };
+
+    SetCurrentResource(resName);
+
+    // Create isolated per-resource _ENV inheriting _G
+    lua_newtable(L_);
+    lua_newtable(L_);
+    lua_getglobal(L_, "_G");
+    lua_setfield(L_, -2, "__index");
+    lua_setmetatable(L_, -2);
+
+    lua_pushstring(L_, resName.c_str());
+    lua_pushcclosure(L_, [](lua_State* Ls) -> int {
+        lua_pushvalue(Ls, lua_upvalueindex(1));
+        return 1;
+    }, 1);
+    lua_setfield(L_, -2, "GetCurrentResourceName");
+
+    lua_pushstring(L_, resName.c_str());
+    lua_pushcclosure(L_, [](lua_State* Ls) -> int {
+        auto* c = GetCLR(Ls);
+        const char* rn = lua_tostring(Ls, lua_upvalueindex(1));
+        if (!c) return 0;
+        std::string rnStr = rn ? rn : "fourm";
+        if (!c->CanSendNuiMessage(rnStr)) return 0;
+        std::string payload = "{}";
+        if (lua_type(Ls, 1) == LUA_TSTRING) payload = lua_tostring(Ls, 1);
+        else if (lua_type(Ls, 1) == LUA_TTABLE) payload = ClientLuaToJson(Ls, 1).dump();
+        c->Nui().PostNuiMessage(rnStr, payload);
+        return 0;
+    }, 1);
+    lua_pushvalue(L_, -1);
+    lua_setfield(L_, -3, "SendNUIMessage");
+    lua_setfield(L_, -2, "SendNuiMessage");
+
+    lua_pushstring(L_, resName.c_str());
+    lua_pushcclosure(L_, [](lua_State* Ls) -> int {
+        auto* c = GetCLR(Ls);
+        const char* rn = lua_tostring(Ls, lua_upvalueindex(1));
+        if (!c) return 0;
+        bool hf = lua_toboolean(Ls, 1) != 0;
+        bool hc = lua_gettop(Ls) >= 2 ? (lua_toboolean(Ls, 2) != 0) : hf;
+        c->SetNuiFocusFromResource(rn ? rn : "fourm", hf, hc);
+        return 0;
+    }, 1);
+    lua_setfield(L_, -2, "SetNuiFocus");
+
+    lua_getglobal(L_, "__fourm_res_envs");
+    lua_pushvalue(L_, -2);
+    lua_setfield(L_, -2, resName.c_str());
+    lua_pop(L_, 1);
+
+    int envRef = luaL_ref(L_, LUA_REGISTRYINDEX);
+
+    // 1) shared_script first
+    for (const auto& fObj : resObj["files"]) {
+        if (fObj.value("kind", "") != "shared_script") continue;
+        std::string rel = fObj.value("path", "");
+        if (rel.empty()) continue;
+        fs::path fp = cacheRoot / resName / rel;
+        if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
+    }
+    // 2) client_script next (skip legacy CitizenIV GFWL sessionmanager client scripts; FourM owns UDP sessions)
+    if (resName == "sessionmanager") {
+        GTAIVAdapter::Log("[Lua] Skipping legacy GFWL client scripts for 'sessionmanager' (handled natively by FourM)");
+        luaL_unref(L_, LUA_REGISTRYINDEX, envRef);
+        return true;
+    }
+    for (const auto& fObj : resObj["files"]) {
+        if (fObj.value("kind", "") != "client_script") continue;
+        std::string rel = fObj.value("path", "");
+        if (rel.empty() || rel == "natives.lua" || rel == "natives_iv.lua") continue;
+        fs::path fp = cacheRoot / resName / rel;
+        if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
+    }
+    // 3) ui_page
+    for (const auto& fObj : resObj["files"]) {
+        if (fObj.value("kind", "") != "ui_page" || !nuiInitialized_) continue;
+        std::string rel = fObj.value("path", "");
+        if (rel.empty()) continue;
+        fs::path fp = cacheRoot / resName / rel;
+        if (fs::exists(fp)) {
+            if (resName == "chat") adapter_.hasHtmlChat = true;
+            nui_.LoadResourcePage(resName, rel);
+            uiLoaded++;
+            GTAIVAdapter::Log("[NUI] Loaded ui_page for '" + resName + "': " + rel);
+        }
+    }
+
+    nlohmann::json startArgs = nlohmann::json::array({resName});
+    DispatchNetEvent("onClientResourceStart", startArgs.dump());
+    luaL_unref(L_, LUA_REGISTRYINDEX, envRef);
+    return true;
+}
+
+bool ClientLuaRuntime::StopClientResource(const std::string& resName) {
+    if (!L_ || resName.empty()) return false;
+    GTAIVAdapter::Log("[HotReload] Stopping client resource '" + resName + "'");
+    nlohmann::json stopArgs = nlohmann::json::array({resName});
+    DispatchNetEvent("onClientResourceStop", stopArgs.dump());
+
+    // 1) Release focus if held by this resource
+    if (focusedResource_ == resName) {
+        SetNuiFocusFromResource(resName, false, false);
+    }
+    // 2) Tear down UI page & DUIs owned by this resource
+    if (nuiInitialized_) {
+        nui_.RemoveResourcePage(resName);
+        if (resName == "chat") adapter_.hasHtmlChat = false;
+        for (auto it = duiOwners_.begin(); it != duiOwners_.end();) {
+            if (it->second == resName) {
+                adapter_.RemoveDuiVisual(it->first);
+                nui_.DestroyDui(it->first);
+                it = duiOwners_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // 3) Remove threads belonging to this resource
+    auto clearThreads = [&](std::vector<ClientLuaThread>& vec) {
+        for (auto it = vec.begin(); it != vec.end();) {
+            if (it->ownerResource == resName) {
+                luaL_unref(L_, LUA_REGISTRYINDEX, it->ref);
+                it = vec.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    clearThreads(threads_);
+    clearThreads(pendingThreads_);
+    nextThreadWake_ = 0;
+
+    // 4) Remove event handlers, commands, NUI callbacks, state bag handlers
+    for (auto eit = eventHandlers_.begin(); eit != eventHandlers_.end();) {
+        auto& list = eit->second;
+        for (auto lit = list.begin(); lit != list.end();) {
+            if (lit->owner == resName) {
+                luaL_unref(L_, LUA_REGISTRYINDEX, lit->ref);
+                lit = list.erase(lit);
+            } else {
+                ++lit;
+            }
+        }
+        if (list.empty()) eit = eventHandlers_.erase(eit);
+        else ++eit;
+    }
+    for (auto it = nuiCallbacks_.begin(); it != nuiCallbacks_.end();) {
+        if (it->second.owner == resName) {
+            luaL_unref(L_, LUA_REGISTRYINDEX, it->second.ref);
+            it = nuiCallbacks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = commands_.begin(); it != commands_.end();) {
+        if (it->second.owner == resName) {
+            luaL_unref(L_, LUA_REGISTRYINDEX, it->second.ref);
+            it = commands_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = stateBagHandlers_.begin(); it != stateBagHandlers_.end();) {
+        if (it->owner == resName) {
+            luaL_unref(L_, LUA_REGISTRYINDEX, it->ref);
+            it = stateBagHandlers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // 5) Clear resource _ENV
+    lua_getglobal(L_, "__fourm_res_envs");
+    if (lua_istable(L_, -1)) {
+        lua_pushnil(L_);
+        lua_setfield(L_, -2, resName.c_str());
+    }
+    lua_pop(L_, 1);
+
+    // 6) Delete native cars, peds, objects, blips spawned by this resource
+    auto hit = resHandles_.find(resName);
+    if (hit != resHandles_.end()) {
+        for (auto rit = hit->second.rbegin(); rit != hit->second.rend(); ++rit) {
+            adapter_.DeleteScriptEntity(rit->kind, rit->handle);
+        }
+        resHandles_.erase(hit);
+    }
+    return true;
+}
+
+bool ClientLuaRuntime::ReloadClientResource(const std::string& cacheDir, const std::string& resName,
+                                            const std::string& singleManifestJson) {
+    if (!L_ || resName.empty() || cacheDir.empty()) return false;
+    StopClientResource(resName);
+    GTAIVAdapter::RegisterStreamedAssets(cacheDir);
+    if (!nuiInitialized_) EnsureNuiInitialized();
+    int scriptsRun = 0;
+    int uiLoaded = 0;
+    bool ok = ExecuteSingleResource(singleManifestJson, cacheDir, scriptsRun, uiLoaded);
+    SetCurrentResource("fourm");
+    GTAIVAdapter::Log("[HotReload] Reloaded '" + resName + "' ok=" + (ok ? "1" : "0") +
+                      " scripts=" + std::to_string(scriptsRun) + " ui=" + std::to_string(uiLoaded));
+    return ok;
+}
+
 bool ClientLuaRuntime::LoadDownloadedResources(const std::string& cacheDir) {
     if (!L_ || resourcesLoaded_ || cacheDir.empty()) return false;
     fs::path cacheRoot(cacheDir);
@@ -1576,118 +1935,8 @@ bool ClientLuaRuntime::LoadDownloadedResources(const std::string& cacheDir) {
         }
     }
 
-    auto runInResEnv = [&](const std::string& filePath, int envRef) -> bool {
-        if (luaL_loadfile(L_, filePath.c_str()) != LUA_OK) {
-            const char* err = lua_tostring(L_, -1);
-            GTAIVAdapter::Log(std::string("[LuaErr] ") + (err ? err : "load error"));
-            lua_pop(L_, 1);
-            return false;
-        }
-        lua_rawgeti(L_, LUA_REGISTRYINDEX, envRef);
-        lua_setupvalue(L_, -2, 1); // Set _ENV for this chunk
-        if (lua_pcall(L_, 0, 0, 0) != LUA_OK) {
-            const char* err = lua_tostring(L_, -1);
-            GTAIVAdapter::Log(std::string("[LuaErr] ") + (err ? err : "runtime error"));
-            adapter_.PushChatMessage("LuaErr", err ? err : "Unknown error");
-            lua_pop(L_, 1);
-            return false;
-        }
-        return true;
-    };
-
     for (const auto& resObj : resArr) {
-        std::string resName = resObj.value("name", "");
-        if (resName.empty() || !resObj.contains("files")) continue;
-        SetCurrentResource(resName);
-
-        // Create isolated per-resource _ENV inheriting _G
-        lua_newtable(L_);
-        lua_newtable(L_);
-        lua_getglobal(L_, "_G");
-        lua_setfield(L_, -2, "__index");
-        lua_setmetatable(L_, -2);
-
-        lua_pushstring(L_, resName.c_str());
-        lua_pushcclosure(L_, [](lua_State* Ls) -> int {
-            lua_pushvalue(Ls, lua_upvalueindex(1));
-            return 1;
-        }, 1);
-        lua_setfield(L_, -2, "GetCurrentResourceName");
-
-        lua_pushstring(L_, resName.c_str());
-        lua_pushcclosure(L_, [](lua_State* Ls) -> int {
-            auto* c = GetCLR(Ls);
-            const char* rn = lua_tostring(Ls, lua_upvalueindex(1));
-            if (!c) return 0;
-            std::string rnStr = rn ? rn : "fourm";
-            if (!c->CanSendNuiMessage(rnStr)) return 0;
-            std::string payload = "{}";
-            if (lua_type(Ls, 1) == LUA_TSTRING) payload = lua_tostring(Ls, 1);
-            else if (lua_type(Ls, 1) == LUA_TTABLE) payload = ClientLuaToJson(Ls, 1).dump();
-            c->Nui().PostNuiMessage(rnStr, payload);
-            return 0;
-        }, 1);
-        lua_pushvalue(L_, -1);
-        lua_setfield(L_, -3, "SendNUIMessage");
-        lua_setfield(L_, -2, "SendNuiMessage");
-
-        lua_pushstring(L_, resName.c_str());
-        lua_pushcclosure(L_, [](lua_State* Ls) -> int {
-            auto* c = GetCLR(Ls);
-            const char* rn = lua_tostring(Ls, lua_upvalueindex(1));
-            if (!c) return 0;
-            bool hf = lua_toboolean(Ls, 1) != 0;
-            bool hc = lua_gettop(Ls) >= 2 ? (lua_toboolean(Ls, 2) != 0) : hf;
-            c->SetNuiFocusFromResource(rn ? rn : "fourm", hf, hc);
-            return 0;
-        }, 1);
-        lua_setfield(L_, -2, "SetNuiFocus");
-
-        lua_getglobal(L_, "__fourm_res_envs");
-        lua_pushvalue(L_, -2);
-        lua_setfield(L_, -2, resName.c_str());
-        lua_pop(L_, 1);
-
-        int envRef = luaL_ref(L_, LUA_REGISTRYINDEX);
-
-        // 1) shared_script first
-        for (const auto& fObj : resObj["files"]) {
-            if (fObj.value("kind", "") != "shared_script") continue;
-            std::string rel = fObj.value("path", "");
-            if (rel.empty()) continue;
-            fs::path fp = cacheRoot / resName / rel;
-            if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
-        }
-        // 2) client_script next (skip legacy CitizenIV GFWL sessionmanager client scripts; FourM owns UDP sessions)
-        if (resName == "sessionmanager") {
-            GTAIVAdapter::Log("[Lua] Skipping legacy GFWL client scripts for 'sessionmanager' (handled natively by FourM)");
-            luaL_unref(L_, LUA_REGISTRYINDEX, envRef);
-            continue;
-        }
-        for (const auto& fObj : resObj["files"]) {
-            if (fObj.value("kind", "") != "client_script") continue;
-            std::string rel = fObj.value("path", "");
-            if (rel.empty() || rel == "natives.lua" || rel == "natives_iv.lua") continue;
-            fs::path fp = cacheRoot / resName / rel;
-            if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
-        }
-        // 3) ui_page
-        for (const auto& fObj : resObj["files"]) {
-            if (fObj.value("kind", "") != "ui_page" || !nuiInitialized_) continue;
-            std::string rel = fObj.value("path", "");
-            if (rel.empty()) continue;
-            fs::path fp = cacheRoot / resName / rel;
-            if (fs::exists(fp)) {
-                if (resName == "chat") adapter_.hasHtmlChat = true;
-                nui_.LoadResourcePage(resName, rel);
-                uiLoaded++;
-                GTAIVAdapter::Log("[NUI] Loaded ui_page for '" + resName + "': " + rel);
-            }
-        }
-
-        nlohmann::json startArgs = nlohmann::json::array({resName});
-        DispatchNetEvent("onClientResourceStart", startArgs.dump());
-        luaL_unref(L_, LUA_REGISTRYINDEX, envRef);
+        ExecuteSingleResource(resObj.dump(), cacheDir, scriptsRun, uiLoaded);
     }
 
     SetCurrentResource("fourm");
@@ -1727,7 +1976,7 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
             // that it cannot spin in a non-yieldable call on the game thread.
             lua_State* co = lua_newthread(L_);
             int ref = luaL_ref(L_, LUA_REGISTRYINDEX);
-            lua_rawgeti(co, LUA_REGISTRYINDEX, it->second);
+            lua_rawgeti(co, LUA_REGISTRYINDEX, it->second.ref);
             try {
                 auto j = nlohmann::json::parse(cb.bodyJson);
                 PushJsonToClientLua(co, j);
@@ -1748,10 +1997,10 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
                 return 0;
             }, 1);
             std::string previous = currentResource_;
-            currentResource_ = cb.resName;
+            SetCurrentResource(cb.resName);
             int results = 0;
             int status = lua_resume(co, nullptr, 2, &results);
-            currentResource_ = previous;
+            SetCurrentResource(previous);
             if (status == LUA_YIELD) {
                 auto delay = results && lua_isinteger(co,-1) ? lua_tointeger(co,-1) : 0;
                 lua_pop(co, results);
@@ -1781,7 +2030,7 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
         int ref = threads_[i].ref;
         int nres = 0;
         std::string previous = currentResource_;
-        currentResource_ = threads_[i].ownerResource;
+        SetCurrentResource(threads_[i].ownerResource);
         auto started=std::chrono::steady_clock::now();
         frameSensitive_ = false;
         int status = lua_resume(co, L_, 0, &nres);
@@ -1789,7 +2038,7 @@ void ClientLuaRuntime::Tick(uint64_t nowMs) {
             std::chrono::steady_clock::now()-started).count());
         auto& cost=luaCosts_[threads_[i].profileName.empty() ? currentResource_ : threads_[i].profileName];
         ++cost.calls; cost.micros+=us; cost.worst=std::max(cost.worst,us);
-        currentResource_ = previous;
+        SetCurrentResource(previous);
         if (status == LUA_YIELD) {
             lua_Integer waitMs = (nres > 0 && lua_isinteger(co, -1)) ? lua_tointeger(co, -1) : 0;
             lua_pop(co, nres);
@@ -1898,9 +2147,9 @@ void ClientLuaRuntime::DispatchNetEvent(const std::string& eventName, const std:
         }
         int nres = 0;
         std::string previous = currentResource_;
-        currentResource_ = handler.owner;
+        SetCurrentResource(handler.owner);
         int status = lua_resume(co, nullptr, argCount, &nres);
-        currentResource_ = previous;
+        SetCurrentResource(previous);
         if (status == LUA_YIELD) {
             auto delay = nres && lua_isinteger(co, -1) ? lua_tointeger(co, -1) : 0;
             lua_pop(co, nres);
@@ -2022,12 +2271,12 @@ void ClientLuaRuntime::DispatchStateBagChange(const std::string& bagName, const 
         lua_pushinteger(L_, 0);
         lua_pushboolean(L_, replicated ? 1 : 0);
         std::string previous = currentResource_;
-        currentResource_ = h.owner;
+        SetCurrentResource(h.owner);
         if (lua_pcall(L_, 5, 0, 0) != LUA_OK) {
             GTAIVAdapter::Log("[StateBagErr][" + h.owner + "] " + lua_tostring(L_, -1));
             lua_pop(L_, 1);
         }
-        currentResource_ = previous;
+        SetCurrentResource(previous);
     }
 }
 

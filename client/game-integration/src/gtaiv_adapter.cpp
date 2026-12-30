@@ -471,6 +471,7 @@ void DrawHudTextLine(int x, int y, COLORREF color, const std::string& utf8) {
 static std::mutex g_d3dMutex;
 static std::atomic<uint32_t> g_lastNativeHash{0};
 static thread_local int g_sehGuardDepth = 0;
+static char g_activeLuaResource[64] = "none";
 
 static void SafeRenderOverlayInner(GTAIVAdapter* adapter, IDirect3DDevice9* dev) {
     __try {
@@ -2106,6 +2107,20 @@ void GTAIVAdapter::RecordNativeTrace(uint32_t hash) {
     g_lastNativeHash.store(hash, std::memory_order_relaxed);
 }
 
+void GTAIVAdapter::SetCurrentLuaResource(const char* name) {
+    const char* src = (name && *name) ? name : "none";
+    size_t n = 0;
+    while (n < sizeof(g_activeLuaResource) - 1 && src[n]) {
+        g_activeLuaResource[n] = src[n];
+        ++n;
+    }
+    g_activeLuaResource[n] = '\0';
+}
+
+const char* GTAIVAdapter::GetCurrentLuaResource() {
+    return g_activeLuaResource[0] ? g_activeLuaResource : "none";
+}
+
 bool GTAIVAdapter::InstallHooks() {
     if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
         return false;
@@ -2934,13 +2949,21 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     }
                 }
                 if (!snap.animNameHash && !scriptAnim_.empty()) {
-                    ScriptClip task{scriptGroup_.c_str(), scriptAnim_.c_str(), 8};
+                    ScriptClip task{scriptGroup_.c_str(), scriptAnim_.c_str(), scriptBlendIn_ > 0.1f ? scriptBlendIn_ : 8.0f};
                     if (captureClip(task) && !FindClip(snap)) {
                         snap.scriptGroup = scriptGroup_;
                         snap.scriptAnim = scriptAnim_;
+                        snap.animFlags = scriptAnimFlags_;
+                        snap.animBlendIn = scriptBlendIn_;
+                        snap.animSpeed = scriptSpeed_;
+                        snap.animStartPhase = scriptStartPhase_;
                     } else if (!InvokeNativeRet<int>(playing, 0, ped, scriptGroup_.c_str(), scriptAnim_.c_str())) {
                         scriptGroup_.clear();
                         scriptAnim_.clear();
+                        scriptAnimFlags_ = PAF_NONE;
+                        scriptBlendIn_ = 8.0f;
+                        scriptSpeed_ = 1.0f;
+                        scriptStartPhase_ = 0.0f;
                     }
                 }
                 if (!snap.animNameHash && cachedLocalState_.animNameHash) {
@@ -4316,12 +4339,14 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 }
                 auto clip = FindClip(rp.targetState);
                 const auto& target = rp.targetState;
-                ScriptClip scripted{target.scriptGroup.c_str(),target.scriptAnim.c_str(),8};
+                float clipBlend = target.animBlendIn > 0.1f ? target.animBlendIn : 8.0f;
+                ScriptClip scripted{target.scriptGroup.c_str(), target.scriptAnim.c_str(), clipBlend};
                 if (!clip && !target.scriptAnim.empty() && scripted.groupKey == target.animGroupHash &&
                     scripted.nameKey == target.animNameHash) clip = &scripted;
                 bool strike = clip && IsStrike(rp.targetState);
+                bool isUpperLayer = clip && ((target.animFlags & PAF_UPPER_BODY) != 0);
                 if (ragdoll || command.airborne || (rp.targetState.moveFlags & PMF_SWIMMING) ||
-                    (!strike && (rp.targetState.moveFlags & (PMF_MELEE | PMF_AIMING | PMF_FIRING)))) clip = nullptr;
+                    (!strike && !isUpperLayer && (rp.targetState.moveFlags & (PMF_MELEE | PMF_AIMING | PMF_FIRING)))) clip = nullptr;
                 if (clip && (rp.activeClip != clip->nameKey ||
                     (strike && rp.lastStrikePhase > rp.targetState.animPhase + 18000))) {
                     rp.nextClipMs = 0;
@@ -4330,8 +4355,8 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 if (strike) rp.lastStrikePhase = rp.targetState.animPhase;
                 if (!clip && rp.activeClip) {
                     if (!ragdoll && !command.airborne) {
-                        if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                         if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
+                        if (fnClearTasks && !isUpperLayer) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     }
                     rp.strikeStartedMs = 0;
                     rp.drive.refresh = 0;
@@ -4345,10 +4370,32 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                         InvokeNativeVoid(ResolveNative(0x65F874DE),clip->group);
                     } else if (!InvokeNativeRet<int>(ResolveNative(0x673E4CD2),0,ped,clip->group,clip->name)) {
                         if (rp.activeClip != clip->nameKey || (!strike && rp.targetState.animPhase < 59000)) {
-                            // Never force TASK_PLAY_ANIM_NON_INTERRUPTABLE infinite loops:
-                            // TASK_PLAY_ANIM_WITH_FLAGS (0,0) plays one-shots cleanly once,
-                            // and repeats looping dances/idles naturally while the sender's clip stays active.
-                            InvokeNativeVoid(ResolveNative(0x75533E74),ped,clip->name,clip->group,clip->blend,0,0);
+                            uint32_t loopBit = (target.animFlags & PAF_LOOP) ? 1u : 0u;
+                            uint32_t holdBit = (target.animFlags & PAF_HOLD_LAST) ? 1u : 0u;
+                            if (isUpperLayer) {
+                                // Blend upper-body/secondary task cleanly (TaskPlayAnimSecondaryUpperBody 0x34574B2A)
+                                // so walking/running continues on lower body while drinking, calling, cuffing, or pointing.
+                                auto fnUpper = ResolveNative(0x34574B2A);
+                                if (fnUpper) {
+                                    InvokeNativeVoid(fnUpper, ped, clip->name, clip->group, clipBlend,
+                                                     uint32_t(0), uint32_t(0), loopBit, holdBit, int32_t(-1));
+                                } else {
+                                    InvokeNativeVoid(ResolveNative(0x75533E74), ped, clip->name, clip->group,
+                                                     clipBlend, uint32_t(0), uint32_t(0x20));
+                                }
+                            } else if (target.animStartPhase > 0.01f && target.animStartPhase < 0.99f && ResolveNative(0x1A122D03)) {
+                                InvokeNativeVoid(ResolveNative(0x1A122D03), ped, clip->name, clip->group,
+                                                 clipBlend, uint32_t(0), uint32_t(0), target.animStartPhase);
+                            } else {
+                                InvokeNativeVoid(ResolveNative(0x75533E74), ped, clip->name, clip->group,
+                                                 clipBlend, uint32_t(0), uint32_t(0));
+                            }
+                            if (target.animSpeed > 0.05f && std::abs(target.animSpeed - 1.0f) > 0.05f) {
+                                // SET_CHAR_ANIM_SPEED (0x759F36AD -> fallback no-op if unavailable)
+                                if (auto fnSpd = ResolveNative(0x759F36AD)) {
+                                    InvokeNativeVoid(fnSpd, ped, clip->group, clip->name, target.animSpeed);
+                                }
+                            }
                             rp.activeClip = clip->nameKey;
                             rp.strikeStartedMs = strike ? nowMs : 0;
                             rp.nextClipMs = nowMs + (strike ? 60 : 250);
@@ -5551,11 +5598,16 @@ bool GTAIVAdapter::PollGameWindow() {
     return g_gameHwnd != nullptr;
 }
 
-void GTAIVAdapter::ObserveScriptAnimation(uint32_t ped, const char* group, const char* name) {
+void GTAIVAdapter::ObserveScriptAnimation(uint32_t ped, const char* group, const char* name,
+                                          float blendIn, float speed, uint16_t animFlags, float startPhase) {
     if (!group || !name || !ped || ped != GetLocalPedHandle() ||
         !ValidAnimLabel(group) || !ValidAnimLabel(name)) return;
     scriptGroup_ = group;
     scriptAnim_ = name;
+    scriptBlendIn_ = std::clamp(blendIn > 0.05f ? blendIn : 8.0f, 0.1f, 25.5f);
+    scriptSpeed_ = std::clamp(speed > 0.05f ? speed : 1.0f, 0.1f, 25.5f);
+    scriptAnimFlags_ = animFlags;
+    scriptStartPhase_ = std::clamp(startPhase, 0.0f, 1.0f);
 }
 
 uint32_t GTAIVAdapter::GetLocalPedHandle() const {
@@ -5567,6 +5619,15 @@ uint32_t GTAIVAdapter::GetLocalPedHandle() const {
     uint32_t ped = 0;
     InvokeNativeVoid(fnGetPlayerChar, uint32_t(0), reinterpret_cast<uint32_t>(&ped));
     return ped;
+}
+
+std::vector<uint16_t> GTAIVAdapter::ActiveRemoteIds() {
+    std::lock_guard<std::mutex> lock(uiMutex_);
+    std::vector<uint16_t> ids;
+    ids.reserve(remoteMeta_.size());
+    for (const auto& entry : remoteMeta_) ids.push_back(entry.first);
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 
 bool GTAIVAdapter::IsRemotePlayerActive(uint16_t serverId) const {
@@ -5776,6 +5837,57 @@ void GTAIVAdapter::ClearDuiVisuals() {
     std::lock_guard<std::mutex> lock(uiMutex_);
     duiVehAttachments_.clear();
     duiDraws_.clear();
+}
+
+void GTAIVAdapter::DeleteScriptEntity(uint8_t kind, uint32_t handle) {
+    if (!handle) return;
+    auto checkExists = [&](uint32_t hash) -> bool {
+        auto fn = ResolveNative(hash);
+        if (!fn) return false;
+        uint32_t ret[4] = {};
+        uint32_t args[1] = {handle};
+        NativeCallContext ctx{};
+        ctx.returnVal = ret;
+        ctx.argCount = 1;
+        ctx.args = args;
+        return SafeCallNative(fn, &ctx) && ret[0] != 0;
+    };
+    switch (kind) {
+    case 0: { // car
+        if (checkExists(HASH_DOES_VEHICLE_EXIST)) {
+            if (auto fnDel = ResolveNative(HASH_DELETE_CAR)) {
+                InvokeNativeVoid(fnDel, reinterpret_cast<uint32_t>(&handle));
+            }
+        }
+        break;
+    }
+    case 1: { // ped
+        if (checkExists(HASH_DOES_CHAR_EXIST)) {
+            if (auto fnDel = ResolveNative(HASH_DELETE_CHAR)) {
+                InvokeNativeVoid(fnDel, reinterpret_cast<uint32_t>(&handle));
+            }
+        }
+        break;
+    }
+    case 2: { // object
+        if (checkExists(0x6DAB78CD)) {
+            if (auto fnDel = ResolveNative(0x62FE6290)) {
+                InvokeNativeVoid(fnDel, reinterpret_cast<uint32_t>(&handle));
+            }
+        }
+        break;
+    }
+    case 3: { // blip
+        if (checkExists(0x590A6FF4)) {
+            auto fnDel = ResolveNative(0x7BBF3625);
+            if (!fnDel) fnDel = ResolveNative(0x66385B6C);
+            if (fnDel) InvokeNativeVoid(fnDel, handle);
+        }
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 } // namespace fourm::client
