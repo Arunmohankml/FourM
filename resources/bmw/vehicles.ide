@@ -1,3 +1,3 @@
 cars
-bmw,	bmw,	car,	BMW,	BMWI7,	VEH@STD,	NULL,	50,	999,	0.2899,	0.2899,	0,	5,	1.0,	0,	ext_all
+bmw,	bmw,	car,	BMW,	BMWI7,	VEH@STD,	VEH@STD_LO4_LO4,	50,	999,	0.2899,	0.2899,	0,	5,	1.0,	0,	ext_gang+ext_requi+ext_strong
 end
