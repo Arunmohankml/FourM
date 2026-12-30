@@ -4450,8 +4450,9 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                 bool turningInPlace = senderIdle && !command.stop && !rp.wasMoving &&
                                       ((rp.wasTurning && hDiff > 6.0f) || hDiff > 10.0f);
                 auto aimWalk = ResolveNative(0x2A2959DA);
-                movingAim = aimWalk && command.mode && rp.targetState.weaponHash &&
-                    (rp.targetState.moveFlags & PMF_AIMING) && !clip && !meleePlaying &&
+                const bool aimingNow = (rp.targetState.moveFlags & PMF_AIMING) != 0;
+                const bool aimFists = aimingNow && (rp.targetState.weaponHash == 0);
+                movingAim = aimWalk && command.mode && aimingNow && !clip && !meleePlaying &&
                     !jumpStarting && !pedInAirNow && !pedJumpAnimNow;
                 if (movingAim) {
                     if (command.move || nowMs >= rp.nextAimMs) {
@@ -4459,7 +4460,7 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                         const auto& t = rp.targetState.aimTarget;
                         InvokeNativeVoid(aimWalk, rp.nativeHandle, d.x, d.y, groundZ, command.mode,
                                          .25f, .5f, uint32_t(0), t.x, t.y, t.z, uint32_t(0));
-                        rp.nextAimMs = nowMs + 220;
+                        rp.nextAimMs = nowMs + 180;
                     }
                 } else if (!jumpStarting && !isGettingUpNow && !clip && !meleePlaying && !command.jump && !command.airborne && !pedInAirNow && !pedJumpAnimNow &&
                     !ragdoll && command.move && fnGoStraight) {
@@ -4471,6 +4472,15 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                     if (fnClearTasks) InvokeNativeVoid(fnClearTasks, rp.nativeHandle);
                     if (fnClearSecTask) InvokeNativeVoid(fnClearSecTask, rp.nativeHandle);
                     rp.nextIdleClearMs = nowMs + 160;
+                }
+                if (aimFists && !ragdoll && !clip) {
+                    const float adx = rp.targetState.aimTarget.x - curX;
+                    const float ady = rp.targetState.aimTarget.y - curY;
+                    if (adx * adx + ady * ady > 0.25f) {
+                        const float aimYaw = std::fmod(std::atan2(-adx, ady) * 57.2957795f + 360.0f, 360.0f);
+                        hDelta = std::remainder(aimYaw - curH, 360.0f);
+                        hDiff = std::abs(hDelta);
+                    }
                 }
                 if (!clip && std::abs(command.playback - rp.playback) > .045f) {
                     InvokeNativeVoid(fnMoveSpeed,rp.nativeHandle,command.playback);
@@ -4515,9 +4525,10 @@ void GTAIVAdapter::SyncRemoteEntitiesOnGameThread() {
                             rp.wasTurning = false;
                         }
                         if (hDiff > 2.5f && fnSetCharHeading) {
-                            float maxStep = rp.wasMoving ? 10.0f
-                                          : (clip || (rp.targetState.moveFlags & PMF_AIMING) ? 14.0f : 6.0f);
-                            float step = std::clamp(hDelta * 0.28f, -maxStep, maxStep);
+                            const bool aimingLock = (rp.targetState.moveFlags & PMF_AIMING) != 0;
+                            float maxStep = aimingLock ? 18.0f
+                                          : (rp.wasMoving ? 10.0f : (clip ? 14.0f : 6.0f));
+                            float step = std::clamp(hDelta * 0.35f, -maxStep, maxStep);
                             float smoothH = std::fmod(curH + step + 360.0f, 360.0f);
                             InvokeNativeVoid(fnSetCharHeading, rp.nativeHandle, smoothH);
                         }

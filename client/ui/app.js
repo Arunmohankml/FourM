@@ -193,6 +193,8 @@ async function refreshStatus() {
     document.getElementById('nickBadge').textContent = appStatus.nickname || 'Player';
     document.getElementById('settingNickname').value = appStatus.nickname || '';
     document.getElementById('settingGtaPath').value = appStatus.gtaPath || '';
+    const dmEl = document.getElementById('settingDisplayMode');
+    if (dmEl) dmEl.value = appStatus.displayMode || 'borderless';
     const wEl = document.getElementById('settingWidth');
     const hEl = document.getElementById('settingHeight');
     const presetEl = document.getElementById('settingResPreset');
@@ -331,6 +333,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btnSaveSettings').onclick = async () => {
         const nickname = document.getElementById('settingNickname').value.trim() || 'Player';
         const gtaPath = document.getElementById('settingGtaPath').value.trim();
+        const displayMode = document.getElementById('settingDisplayMode').value || 'borderless';
         const width = parseInt(document.getElementById('settingWidth').value, 10) || 1280;
         const height = parseInt(document.getElementById('settingHeight').value, 10) || 720;
         const commandlineFlags = Array.from(document.querySelectorAll('.cmd-chk:checked')).map(c => c.value);
@@ -339,7 +342,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const discordShowChar = document.getElementById('chkDiscordChar').checked;
         const crashUploadConsent = document.getElementById('chkCrashConsent').checked;
         const res = await apiPost('/api/settings', {
-            nickname, gtaPath, width, height, commandlineFlags, commandlineCustom,
+            nickname, gtaPath, displayMode, width, height, commandlineFlags, commandlineCustom,
             discordRpc, discordShowChar, crashUploadConsent
         });
         await refreshStatus();

@@ -142,8 +142,13 @@
                     <button class="btn-secondary" id="btnBrowseGta">Browse...</button>
                 </div>
 
-                <label style="margin-top:14px;display:block;">Display Resolution (applied before game start)</label>
+                <label style="margin-top:14px;display:block;">Display Mode &amp; Resolution (applied before game start)</label>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                    <select id="settingDisplayMode" style="min-width:165px;">
+                        <option value="fullscreen">Fullscreen (stretched)</option>
+                        <option value="borderless">Borderless Fullscreen</option>
+                        <option value="windowed">Windowed</option>
+                    </select>
                     <select id="settingResPreset" style="flex:1;min-width:170px;">
                         <option value="1280x720">1280 x 720 (HD)</option>
                         <option value="1366x768">1366 x 768</option>

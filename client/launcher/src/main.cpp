@@ -282,7 +282,8 @@ struct LauncherConfig {
     bool discordRpc = true;
     bool discordShowChar = true;
     bool crashUploadConsent = false;
-    std::vector<std::string> commandlineFlags = {"-norestrictions", "-nomemrestrict", "-availablevidmem 4096", "-windowed", "-borderless"};
+    std::string displayMode = "borderless"; // "fullscreen", "borderless", "windowed"
+    std::vector<std::string> commandlineFlags = {"-norestrictions", "-nomemrestrict", "-availablevidmem 4096"};
     std::string commandlineCustom;
 };
 
@@ -302,6 +303,7 @@ std::string BrowseForGtaFolder() {
 }
 
 void WriteGtaCommandlineFile(const std::string& gtaPath, int width, int height,
+                             const std::string& displayMode,
                              const std::vector<std::string>& flags, const std::string& custom) {
     if (gtaPath.empty() || !fs::exists(gtaPath)) return;
     std::ofstream cf((fs::path(gtaPath) / "commandline.txt").string(), std::ios::trunc);
@@ -309,10 +311,19 @@ void WriteGtaCommandlineFile(const std::string& gtaPath, int width, int height,
     if (width >= 640 && height >= 480) {
         cf << "-width " << width << "\n-height " << height << "\n";
     }
+    if (displayMode == "fullscreen") {
+        cf << "-fullscreen\n";
+    } else if (displayMode == "borderless") {
+        cf << "-windowed\n-borderless\n";
+    } else {
+        cf << "-windowed\n";
+    }
     for (const auto& fl : flags) {
-        if (!fl.empty() && fl.rfind("-width", 0) != 0 && fl.rfind("-height", 0) != 0) {
-            cf << fl << "\n";
+        if (fl.empty() || fl.rfind("-width", 0) == 0 || fl.rfind("-height", 0) == 0 ||
+            fl == "-fullscreen" || fl == "-windowed" || fl == "-borderless") {
+            continue;
         }
+        cf << fl << "\n";
     }
     if (!custom.empty()) {
         cf << custom << "\n";
@@ -490,6 +501,7 @@ void LoadConfig(const std::string& path, LauncherConfig& cfg) {
         cfg.discordRpc = j.value("discordRpc", cfg.discordRpc);
         cfg.discordShowChar = j.value("discordShowChar", cfg.discordShowChar);
         cfg.crashUploadConsent = j.value("crashUploadConsent", cfg.crashUploadConsent);
+        cfg.displayMode = j.value("displayMode", cfg.displayMode);
         cfg.commandlineCustom = j.value("commandlineCustom", cfg.commandlineCustom);
         if (j.contains("commandlineFlags") && j["commandlineFlags"].is_array()) {
             cfg.commandlineFlags = j["commandlineFlags"].get<std::vector<std::string>>();
@@ -513,6 +525,7 @@ void SaveConfig(const std::string& path, const LauncherConfig& cfg) {
     j["discordRpc"] = cfg.discordRpc;
     j["discordShowChar"] = cfg.discordShowChar;
     j["crashUploadConsent"] = cfg.crashUploadConsent;
+    j["displayMode"] = cfg.displayMode;
     j["commandlineFlags"] = cfg.commandlineFlags;
     j["commandlineCustom"] = cfg.commandlineCustom;
     if (cfg.lastGtaWidth > 0 && cfg.lastGtaHeight > 0) {
@@ -1035,6 +1048,24 @@ LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return 0;
             }
             auto applyEmbedChild = [&](HWND gta, bool firstAttach) {
+                std::string mode;
+                {
+                    std::lock_guard<std::mutex> lk(g_rt->stateMutex);
+                    mode = g_rt->cfg.displayMode;
+                }
+                if (mode == "fullscreen") {
+                    g_rt->gtaHwnd = gta;
+                    g_rt->wantEmbed.store(false);
+                    int sw = (std::max)(640, GetSystemMetrics(SM_CXSCREEN));
+                    int sh = (std::max)(480, GetSystemMetrics(SM_CYSCREEN));
+                    SetWindowLongW(gta, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+                    SetWindowPos(gta, HWND_TOP, 0, 0, sw, sh, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+                    ShowWindowAsync(gta, SW_SHOWMAXIMIZED);
+                    SetForegroundWindow(gta);
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    g_rt->AppendLog("Fullscreen display mode active (" + std::to_string(sw) + "x" + std::to_string(sh) + ")");
+                    return;
+                }
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
                 int cw = rc.right - rc.left;
@@ -1537,6 +1568,7 @@ int main(int argc, char** argv) {
                 j["discordRpc"] = rt.cfg.discordRpc;
                 j["discordShowChar"] = rt.cfg.discordShowChar;
                 j["crashUploadConsent"] = rt.cfg.crashUploadConsent;
+                j["displayMode"] = rt.cfg.displayMode;
                 j["commandlineFlags"] = rt.cfg.commandlineFlags;
                 j["commandlineCustom"] = rt.cfg.commandlineCustom;
                 j["logs"] = rt.logs;
@@ -1592,6 +1624,12 @@ int main(int argc, char** argv) {
                                 rt.cfg.lastGtaHeight = nh;
                             }
                         }
+                        if (j.contains("displayMode")) {
+                            std::string dm = j["displayMode"].get<std::string>();
+                            if (dm != "fullscreen" && dm != "borderless" && dm != "windowed") dm = "borderless";
+                            if (dm != rt.cfg.displayMode) restartRequired = true;
+                            rt.cfg.displayMode = dm;
+                        }
                         if (j.contains("commandlineFlags") && j["commandlineFlags"].is_array()) {
                             auto nf = j["commandlineFlags"].get<std::vector<std::string>>();
                             if (nf != rt.cfg.commandlineFlags) restartRequired = true;
@@ -1608,7 +1646,7 @@ int main(int argc, char** argv) {
                         auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
                         if (restartRequired && gta.found) {
                             WriteGtaCommandlineFile(gta.path, rt.cfg.lastGtaWidth, rt.cfg.lastGtaHeight,
-                                                    rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
+                                                    rt.cfg.displayMode, rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
                         }
                         SaveConfig(cfgPath, rt.cfg);
                         newNick = rt.cfg.nickname;
