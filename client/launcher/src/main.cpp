@@ -1141,6 +1141,30 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         }
     }
 
+    // Once packed inside _fourm_merged/fourm_addons.img, remove loose .wft/.wtd copies so client cache stays clean.
+    if (!validAssets.empty() && fs::exists(imgOutPath, ec) && fs::file_size(imgOutPath, ec) > 0) {
+        size_t cleaned = 0;
+        for (const auto& a : validAssets) {
+            std::error_code rec;
+            if (fs::exists(a.path, rec) && fs::remove(a.path, rec)) {
+                ++cleaned;
+            }
+        }
+        // Remove now-empty stream/ and resource folders (leave packs/ and _fourm_merged/ untouched).
+        for (const auto& resEntry : fs::directory_iterator(cacheRoot, ec)) {
+            if (!resEntry.is_directory(ec)) continue;
+            std::string rname = resEntry.path().filename().string();
+            if (rname == "packs" || rname == "_fourm_merged") continue;
+            std::error_code dec;
+            fs::path sdir = resEntry.path() / "stream";
+            if (fs::is_directory(sdir, dec) && fs::is_empty(sdir, dec)) fs::remove(sdir, dec);
+            if (fs::is_empty(resEntry.path(), dec)) fs::remove(resEntry.path(), dec);
+        }
+        if (cleaned > 0) {
+            rt.AppendLog("[AddonStream] Packed & cleaned " + std::to_string(cleaned) + " loose .wft/.wtd files from client cache");
+        }
+    }
+
     rt.AppendLog("[AddonStream] Cached in " + mergedDir.string() +
                  " (GTA IV untouched) ide=" + std::to_string(mergedIde) +
                  " handling=" + std::to_string(mergedHandling) +
@@ -2377,7 +2401,15 @@ int main(int argc, char** argv) {
                                         fs::path localFile = cacheRoot / resName / rel;
                                         std::string idxKey = resName + "/" + rel;
                                         bool match = false;
-                                        if (fs::exists(localFile, ec)) {
+                                        // If model is already packed into _fourm_merged/fourm_addons.img with matching hash/size, skip re-download!
+                                        if ((relExt == ".wft" || relExt == ".wtd") &&
+                                            fs::exists(cacheRoot / "_fourm_merged" / "fourm_addons.img", ec) &&
+                                            clientIdx.contains(idxKey) && clientIdx[idxKey].is_object() &&
+                                            clientIdx[idxKey].value("s", uint64_t(0)) == expectedSize &&
+                                            clientIdx[idxKey].value("h", uint64_t(0)) == expectedHash) {
+                                            match = true;
+                                        }
+                                        if (!match && fs::exists(localFile, ec)) {
                                             uint64_t localSize = fs::file_size(localFile, ec);
                                             auto localMt = fs::last_write_time(localFile, ec);
                                             int64_t localMtTicks = ec ? 0 : static_cast<int64_t>(localMt.time_since_epoch().count());
