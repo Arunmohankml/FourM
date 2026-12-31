@@ -1828,6 +1828,12 @@ HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD d
                                DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
     std::string redirected;
     const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
+    if (!redirected.empty()) {
+        static std::atomic<int> s_redirLogs{0};
+        if (s_redirLogs.fetch_add(1) < 12) {
+            AdapterLog(std::string("[Stream] CreateFileA redirect: ") + lpFileName + " -> " + redirected);
+        }
+    }
     return g_origCreateFileA(usePath, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                              dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
@@ -1845,10 +1851,16 @@ BOOL WINAPI Hook_GetFileAttributesExA(LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS 
 }
 
 void InstallVirtualCacheRedirects(const std::string& cacheDir) {
-    if (cacheDir.empty()) return;
+    if (cacheDir.empty()) {
+        AdapterLog("[Stream] Virtual cache redirect skipped: empty cacheDir");
+        return;
+    }
     std::error_code ec;
     std::filesystem::path mergedDir = std::filesystem::path(cacheDir) / "_fourm_merged";
-    if (!std::filesystem::exists(mergedDir, ec) || !std::filesystem::is_directory(mergedDir, ec)) return;
+    if (!std::filesystem::exists(mergedDir, ec) || !std::filesystem::is_directory(mergedDir, ec)) {
+        AdapterLog("[Stream] Virtual cache redirect skipped: missing " + mergedDir.string());
+        return;
+    }
 
     std::pair<const char*, const char*> mappings[] = {
         {"\\common\\data\\vehicles.ide", "vehicles.ide"},
@@ -1869,7 +1881,11 @@ void InstallVirtualCacheRedirects(const std::string& cacheDir) {
             }
         }
     }
-    if (added == 0 || g_virtPathHooksInstalled) return;
+    if (added == 0 || g_virtPathHooksInstalled) {
+        AdapterLog("[Stream] Virtual cache redirect skipped: added=" + std::to_string(added) +
+                   " installed=" + std::to_string(g_virtPathHooksInstalled));
+        return;
+    }
 
     MH_Initialize();
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
@@ -1888,7 +1904,7 @@ void InstallVirtualCacheRedirects(const std::string& cacheDir) {
     }
     g_virtPathHooksInstalled = true;
     AdapterLog("[Stream] Virtual cache redirects active for " + std::to_string(added) +
-               " addon files (GTA IV game folder untouched)");
+               " addon files from " + mergedDir.string() + " (GTA IV game folder untouched)");
 }
 
 void TryRegisterEarlyCacheFromConnectJson() {
@@ -1896,17 +1912,26 @@ void TryRegisterEarlyCacheFromConnectJson() {
     if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
     std::filesystem::path cfgPath = std::filesystem::path(exePath).parent_path() / "fourm_connect.json";
     std::ifstream cf(cfgPath);
-    if (!cf.is_open()) return;
+    if (!cf.is_open()) {
+        AdapterLog("[Stream] Early cache check: failed to open " + cfgPath.string());
+        return;
+    }
     std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
     auto keyPos = text.find("\"cacheDir\"");
-    if (keyPos == std::string::npos) return;
+    if (keyPos == std::string::npos) {
+        AdapterLog("[Stream] Early cache check: no cacheDir key in fourm_connect.json");
+        return;
+    }
     auto colon = text.find(':', keyPos);
     auto q1 = text.find('"', colon);
     auto q2 = text.find('"', q1 + 1);
     while (q2 != std::string::npos && text[q2 - 1] == '\\') {
         q2 = text.find('"', q2 + 1);
     }
-    if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1 + 1) return;
+    if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1 + 1) {
+        AdapterLog("[Stream] Early cache check: cacheDir empty in fourm_connect.json");
+        return;
+    }
     std::string raw = text.substr(q1 + 1, q2 - q1 - 1);
     std::string cacheDir;
     for (size_t i = 0; i < raw.size(); ++i) {
