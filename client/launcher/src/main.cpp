@@ -821,6 +821,50 @@ void EnsureBackupFile(const fs::path& filePath) {
     }
 }
 
+// FiveM-style Content-Addressable Storage (CAS): shared across ALL servers under cache/priv/<xx>/<hash>.
+// No readable filenames or extensions (.lua, .html, .wft, .wtd) exist in cache/priv/.
+fs::path PrivBlobPath(const fs::path& cacheBase, uint64_t hash) {
+    char shard[4] = {};
+    char name[20] = {};
+    std::snprintf(shard, sizeof(shard), "%02x", static_cast<unsigned>((hash >> 56) & 0xFFu));
+    std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(hash));
+    return cacheBase / "priv" / shard / name;
+}
+
+bool WritePrivBlobAtomic(const fs::path& cacheBase, uint64_t expectedHash, const std::string& bytes) {
+    std::error_code ec;
+    fs::path unconf = cacheBase / "priv" / "unconfirmed";
+    fs::create_directories(unconf, ec);
+    char name[24] = {};
+    std::snprintf(name, sizeof(name), "%016llx.tmp", static_cast<unsigned long long>(expectedHash));
+    fs::path tmp = unconf / name;
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (!out) return false;
+    }
+    fs::path finalPath = PrivBlobPath(cacheBase, expectedHash);
+    fs::create_directories(finalPath.parent_path(), ec);
+    fs::rename(tmp, finalPath, ec);
+    if (ec) {
+        fs::remove(finalPath, ec);
+        ec.clear();
+        fs::rename(tmp, finalPath, ec);
+    }
+    return !ec;
+}
+
+bool EnsureHardLinkOrCopy(const fs::path& linkPath, const fs::path& targetPath) {
+    std::error_code ec;
+    fs::create_directories(linkPath.parent_path(), ec);
+    if (fs::exists(linkPath, ec)) fs::remove(linkPath, ec);
+    if (CreateHardLinkW(linkPath.c_str(), targetPath.c_str(), nullptr)) return true;
+    fs::copy_file(targetPath, linkPath, fs::copy_options::overwrite_existing, ec);
+    return !ec;
+}
+
 void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& cacheRoot, LauncherRuntime& rt) {
     std::error_code ec;
     if (gtaPath.empty() || !fs::exists(cacheRoot, ec) || !fs::is_directory(cacheRoot, ec)) return;
@@ -856,11 +900,50 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     };
 
+    // Collect unique resource names from packs/*.fpack, loose folders, and resources_manifest.json
+    std::set<std::string> resNames;
+    fs::path packsDir = cacheRoot / "packs";
+    if (fs::is_directory(packsDir, ec)) {
+        for (const auto& pe : fs::directory_iterator(packsDir, ec)) {
+            if (!pe.is_regular_file(ec)) continue;
+            if (ToLowerStr(pe.path().extension().string()) == ".fpack") {
+                resNames.insert(pe.path().stem().string());
+            }
+        }
+    }
     for (const auto& resEntry : fs::directory_iterator(cacheRoot, ec)) {
         if (!resEntry.is_directory(ec)) continue;
-        fs::path resDir = resEntry.path();
-        std::string resName = resDir.filename().string();
-        if (resName == "packs" || resName == "_fourm_merged") continue;
+        std::string rn = resEntry.path().filename().string();
+        if (rn != "packs" && rn != "_fourm_merged") resNames.insert(rn);
+    }
+
+    // Map any .wft/.wtd stored in FiveM-style shared CAS (cache/priv/<xx>/<hash>) via resources_manifest.json
+    fs::path cacheBase = cacheRoot.parent_path();
+    fs::path manifestPath = cacheRoot / "resources_manifest.json";
+    if (fs::is_regular_file(manifestPath, ec)) {
+        try {
+            nlohmann::json resArr = nlohmann::json::parse(readAllText(manifestPath));
+            if (resArr.is_array()) {
+                for (const auto& ro : resArr) {
+                    if (!ro.contains("files") || !ro["files"].is_array()) continue;
+                    for (const auto& fo : ro["files"]) {
+                        std::string rel = fo.value("path", "");
+                        uint64_t fh = fo.value("hash", uint64_t(0));
+                        if (rel.empty() || fh == 0) continue;
+                        std::string ext = ToLowerStr(fs::path(rel).extension().string());
+                        if (ext != ".wft" && ext != ".wtd") continue;
+                        fs::path blob = PrivBlobPath(cacheBase, fh);
+                        if (fs::is_regular_file(blob, ec)) {
+                            streamAssets[ToLowerStr(fs::path(rel).filename().string())] = blob;
+                        }
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+
+    for (const auto& resName : resNames) {
+        fs::path resDir = cacheRoot / resName;
 
         // Read metadata from encrypted FPK1 pack in memory first, falling back to loose files.
         std::map<std::string, std::string> packMeta;
@@ -1145,6 +1228,9 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
     if (!validAssets.empty() && fs::exists(imgOutPath, ec) && fs::file_size(imgOutPath, ec) > 0) {
         size_t cleaned = 0;
         for (const auto& a : validAssets) {
+            // Never delete shared CAS blobs under cache/priv/; only clean loose files inside cache/<server>/<res>/stream/.
+            std::string pStr = a.path.string();
+            if (pStr.find("\\priv\\") != std::string::npos || pStr.find("/priv/") != std::string::npos) continue;
             std::error_code rec;
             if (fs::exists(a.path, rec) && fs::remove(a.path, rec)) {
                 ++cleaned;
@@ -2338,34 +2424,30 @@ int main(int argc, char** argv) {
                                     resName.find_first_of("/\\:") != std::string::npos || !resObj.contains("files"))
                                     throw std::runtime_error("Invalid resource name");
 
-                                // Sync encrypted FPK1 bundle into cache/packs/<res>.fpack when server advertises one.
+                                // Sync encrypted FPK1 bundle via FiveM-style shared CAS (cache/priv/<xx>/<hash>) + 0-byte hardlink into packs/<res>.fpack
+                                fs::path cacheBase = cacheRoot.parent_path();
                                 uint64_t packHash = resObj.value("packHash", uint64_t(0));
                                 uint64_t packSize = resObj.value("packSize", uint64_t(0));
                                 bool packReady = false;
                                 if (packHash != 0 && packSize > 0) {
+                                    fs::path privPack = PrivBlobPath(cacheBase, packHash);
                                     fs::path packFile = cacheRoot / "packs" / (resName + ".fpack");
                                     std::string pKey = "pack:" + resName;
-                                    if (fs::exists(packFile, ec) && clientIdx.contains(pKey) && clientIdx[pKey].is_object()) {
-                                        if (clientIdx[pKey].value("s", uint64_t(0)) == packSize &&
-                                            clientIdx[pKey].value("h", uint64_t(0)) == packHash) {
-                                            packReady = true;
-                                        }
-                                    }
-                                    if (!packReady) {
+                                    if (fs::is_regular_file(privPack, ec) && fs::file_size(privPack, ec) == packSize) {
+                                        if (!fs::exists(packFile, ec)) EnsureHardLinkOrCopy(packFile, privPack);
+                                        clientIdx[pKey] = {{"s", packSize}, {"h", packHash}};
+                                        clientIdxDirty = true;
+                                        packReady = true;
+                                    } else {
                                         std::string packBytes;
                                         if (HttpGetRaw(host, port, "/files/" + resName + "/__pack__.fpack", packBytes)) {
                                             uint64_t ph = 14695981039346656037ULL;
                                             for (unsigned char ch : packBytes) { ph ^= ch; ph *= 1099511628211ULL; }
-                                            if (ph == packHash) {
-                                                fs::create_directories(packFile.parent_path(), ec);
-                                                std::ofstream pout(packFile, std::ios::binary | std::ios::trunc);
-                                                pout.write(packBytes.data(), static_cast<std::streamsize>(packBytes.size()));
-                                                pout.close();
-                                                if (pout) {
-                                                    clientIdx[pKey] = {{"s", packSize}, {"h", packHash}};
-                                                    clientIdxDirty = true;
-                                                    packReady = true;
-                                                }
+                                            if (ph == packHash && WritePrivBlobAtomic(cacheBase, packHash, packBytes)) {
+                                                EnsureHardLinkOrCopy(packFile, privPack);
+                                                clientIdx[pKey] = {{"s", packSize}, {"h", packHash}};
+                                                clientIdxDirty = true;
+                                                packReady = true;
                                             }
                                         }
                                     }
@@ -2401,8 +2483,18 @@ int main(int argc, char** argv) {
                                         fs::path localFile = cacheRoot / resName / rel;
                                         std::string idxKey = resName + "/" + rel;
                                         bool match = false;
+                                        // FiveM-style shared CAS check: if blob already exists in cache/priv/<xx>/<hash>, instant cache hit across ALL servers!
+                                        if ((relExt == ".wft" || relExt == ".wtd") && expectedHash != 0) {
+                                            fs::path privBlob = PrivBlobPath(cacheBase, expectedHash);
+                                            if (fs::is_regular_file(privBlob, ec) &&
+                                                (expectedSize == 0 || fs::file_size(privBlob, ec) == expectedSize)) {
+                                                match = true;
+                                                clientIdx[idxKey] = {{"s", expectedSize}, {"h", expectedHash}};
+                                                clientIdxDirty = true;
+                                            }
+                                        }
                                         // If model is already packed into _fourm_merged/fourm_addons.img with matching hash/size, skip re-download!
-                                        if ((relExt == ".wft" || relExt == ".wtd") &&
+                                        if (!match && (relExt == ".wft" || relExt == ".wtd") &&
                                             fs::exists(cacheRoot / "_fourm_merged" / "fourm_addons.img", ec) &&
                                             clientIdx.contains(idxKey) && clientIdx[idxKey].is_object() &&
                                             clientIdx[idxKey].value("s", uint64_t(0)) == expectedSize &&
@@ -2442,14 +2534,20 @@ int main(int argc, char** argv) {
                                                 uint64_t h = 14695981039346656037ULL;
                                                 for (unsigned char ch : fileBytes) { h ^= ch; h *= 1099511628211ULL; }
                                                 if (h != expectedHash) throw std::runtime_error("Resource checksum mismatch");
-                                                fs::create_directories(localFile.parent_path(), ec);
-                                                std::ofstream outF(localFile, std::ios::binary);
-                                                outF.write(fileBytes.data(), static_cast<std::streamsize>(fileBytes.size()));
-                                                outF.close();
-                                                if (!outF) throw std::runtime_error("Resource write failed");
-                                                auto mt = fs::last_write_time(localFile, ec);
-                                                int64_t mtTicks = ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
-                                                clientIdx[idxKey] = {{"s", fileBytes.size()}, {"m", mtTicks}, {"h", h}};
+                                                if (relExt == ".wft" || relExt == ".wtd") {
+                                                    // Store opaque content-addressed blob in cache/priv/<xx>/<hash> (no readable .wft/.wtd filename!)
+                                                    if (!WritePrivBlobAtomic(cacheBase, h, fileBytes)) throw std::runtime_error("CAS write failed");
+                                                    clientIdx[idxKey] = {{"s", fileBytes.size()}, {"h", h}};
+                                                } else {
+                                                    fs::create_directories(localFile.parent_path(), ec);
+                                                    std::ofstream outF(localFile, std::ios::binary);
+                                                    outF.write(fileBytes.data(), static_cast<std::streamsize>(fileBytes.size()));
+                                                    outF.close();
+                                                    if (!outF) throw std::runtime_error("Resource write failed");
+                                                    auto mt = fs::last_write_time(localFile, ec);
+                                                    int64_t mtTicks = ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
+                                                    clientIdx[idxKey] = {{"s", fileBytes.size()}, {"m", mtTicks}, {"h", h}};
+                                                }
                                                 clientIdxDirty = true;
                                                 downloaded++;
                                             } else throw std::runtime_error("Resource download failed");
