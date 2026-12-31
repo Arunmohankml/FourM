@@ -12,6 +12,7 @@
 
 #include "nlohmann/json.hpp"
 #include "fourm/udp_socket.hpp"
+#include "fourm/packfile.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -858,11 +859,35 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
     for (const auto& resEntry : fs::directory_iterator(cacheRoot, ec)) {
         if (!resEntry.is_directory(ec)) continue;
         fs::path resDir = resEntry.path();
+        std::string resName = resDir.filename().string();
+        if (resName == "packs" || resName == "_fourm_merged") continue;
+
+        // Read metadata from encrypted FPK1 pack in memory first, falling back to loose files.
+        std::map<std::string, std::string> packMeta;
+        fs::path packPath = cacheRoot / "packs" / (resName + ".fpack");
+        if (fs::is_regular_file(packPath, ec)) {
+            std::vector<fourm::pack::PackInputEntry> pEntries;
+            if (fourm::pack::ReadEncryptedPack(packPath, resName, pEntries)) {
+                for (auto& pe : pEntries) {
+                    std::string low = ToLowerStr(pe.relPath);
+                    std::replace(low.begin(), low.end(), '\\', '/');
+                    if (low == "vehicles.ide" || low == "handling.dat" || low == "carcols.dat") {
+                        packMeta[low] = std::move(pe.data);
+                    }
+                }
+            }
+        }
+        auto getMeta = [&](const std::string& fname) -> std::string {
+            auto it = packMeta.find(fname);
+            if (it != packMeta.end()) return it->second;
+            fs::path fp = resDir / fname;
+            return fs::exists(fp, ec) ? readAllText(fp) : std::string{};
+        };
 
         // 1. vehicles.ide (lines between "cars" and "end")
-        fs::path resIde = resDir / "vehicles.ide";
-        if (fs::exists(resIde, ec)) {
-            std::istringstream iss(readAllText(resIde));
+        std::string ideText = getMeta("vehicles.ide");
+        if (!ideText.empty()) {
+            std::istringstream iss(ideText);
             std::string line;
             bool inCars = false;
             while (std::getline(iss, line)) {
@@ -879,9 +904,9 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         }
 
         // 2. handling.dat (vehicle lines starting with identifier followed by float mass)
-        fs::path resHandling = resDir / "handling.dat";
-        if (fs::exists(resHandling, ec)) {
-            std::istringstream iss(readAllText(resHandling));
+        std::string handlingText = getMeta("handling.dat");
+        if (!handlingText.empty()) {
+            std::istringstream iss(handlingText);
             std::string line;
             while (std::getline(iss, line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -898,9 +923,9 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         }
 
         // 3. carcols.dat (lines inside "car" / "car3" ... "end")
-        fs::path resCarcols = resDir / "carcols.dat";
-        if (fs::exists(resCarcols, ec)) {
-            std::istringstream iss(readAllText(resCarcols));
+        std::string carcolsText = getMeta("carcols.dat");
+        if (!carcolsText.empty()) {
+            std::istringstream iss(carcolsText);
             std::string line;
             bool inCar = false;
             while (std::getline(iss, line)) {
@@ -2251,17 +2276,17 @@ int main(int argc, char** argv) {
                                 // Sync encrypted FPK1 bundle into cache/packs/<res>.fpack when server advertises one.
                                 uint64_t packHash = resObj.value("packHash", uint64_t(0));
                                 uint64_t packSize = resObj.value("packSize", uint64_t(0));
+                                bool packReady = false;
                                 if (packHash != 0 && packSize > 0) {
                                     fs::path packFile = cacheRoot / "packs" / (resName + ".fpack");
                                     std::string pKey = "pack:" + resName;
-                                    bool packCached = false;
                                     if (fs::exists(packFile, ec) && clientIdx.contains(pKey) && clientIdx[pKey].is_object()) {
                                         if (clientIdx[pKey].value("s", uint64_t(0)) == packSize &&
                                             clientIdx[pKey].value("h", uint64_t(0)) == packHash) {
-                                            packCached = true;
+                                            packReady = true;
                                         }
                                     }
-                                    if (!packCached) {
+                                    if (!packReady) {
                                         std::string packBytes;
                                         if (HttpGetRaw(host, port, "/files/" + resName + "/__pack__.fpack", packBytes)) {
                                             uint64_t ph = 14695981039346656037ULL;
@@ -2274,6 +2299,7 @@ int main(int argc, char** argv) {
                                                 if (pout) {
                                                     clientIdx[pKey] = {{"s", packSize}, {"h", packHash}};
                                                     clientIdxDirty = true;
+                                                    packReady = true;
                                                 }
                                             }
                                         }
@@ -2292,6 +2318,20 @@ int main(int argc, char** argv) {
                                     if (rel.empty() || rel.find("..") != std::string::npos ||
                                         rel.find(':') != std::string::npos || fs::path(rel).has_root_path())
                                         throw std::runtime_error("Invalid resource file path");
+                                    std::string relExt = ToLowerStr(fs::path(rel).extension().string());
+                                    if (packReady && relExt != ".wft" && relExt != ".wtd") {
+                                        // Stored encrypted inside cache/packs/<res>.fpack; remove any stale plaintext file!
+                                        fs::path staleFile = cacheRoot / resName / rel;
+                                        if (fs::exists(staleFile, ec)) fs::remove(staleFile, ec);
+                                        cached++;
+                                        doneFiles++;
+                                        {
+                                            std::lock_guard<std::mutex> lk(syncMutex);
+                                            syncState.doneFiles = doneFiles;
+                                            syncState.cached = cached;
+                                        }
+                                        continue;
+                                    }
                                     {
                                         fs::path localFile = cacheRoot / resName / rel;
                                         std::string idxKey = resName + "/" + rel;

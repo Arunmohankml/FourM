@@ -1,5 +1,6 @@
 #include "fourm_client/nui_host.hpp"
 #include "fourm_client/gtaiv_adapter.hpp"
+#include "fourm/packfile.hpp"
 #include "nlohmann/json.hpp"
 
 #define WIN32_LEAN_AND_MEAN
@@ -725,10 +726,38 @@ struct NuiHost::Impl {
                             rootDir = cacheDir;
                         }
                         fs::path full = fs::path(rootDir) / rel;
-                        std::ifstream f(full, std::ios::binary);
-                        if (f.is_open()) {
-                            mime = GetMimeType(full);
-                            respBody.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        bool loadedFromPack = false;
+                        // Serve HTML/CSS/JS/assets directly from encrypted FPK1 packs in memory first.
+                        auto slashPos = rel.find('/');
+                        if (slashPos != std::string::npos) {
+                            std::string resName = rel.substr(0, slashPos);
+                            std::string innerRel = rel.substr(slashPos + 1);
+                            std::replace(innerRel.begin(), innerRel.end(), '\\', '/');
+                            fs::path packPath = fs::path(rootDir) / "packs" / (resName + ".fpack");
+                            std::error_code pec;
+                            if (fs::is_regular_file(packPath, pec)) {
+                                std::vector<fourm::pack::PackInputEntry> pEntries;
+                                if (fourm::pack::ReadEncryptedPack(packPath, resName, pEntries)) {
+                                    for (auto& pe : pEntries) {
+                                        std::string norm = pe.relPath;
+                                        std::replace(norm.begin(), norm.end(), '\\', '/');
+                                        if (norm == innerRel) {
+                                            mime = GetMimeType(full);
+                                            respBody = std::move(pe.data);
+                                            loadedFromPack = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        std::ifstream f;
+                        if (!loadedFromPack) f.open(full, std::ios::binary);
+                        if (loadedFromPack || f.is_open()) {
+                            if (!loadedFromPack) {
+                                mime = GetMimeType(full);
+                                respBody.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                            }
                             if (mime == "text/html; charset=utf-8") {
                                 const std::string basePrefix = "http://127.0.0.1:" + std::to_string(httpPort) + "/";
                                 size_t pos = 0;

@@ -1,6 +1,7 @@
 #include "fourm_client/client_lua.hpp"
 #include "fourm_client/gtaiv_adapter.hpp"
 #include "fourm/udp_socket.hpp"
+#include "fourm/packfile.hpp"
 #include "nlohmann/json.hpp"
 
 extern "C" {
@@ -1690,6 +1691,42 @@ bool ClientLuaRuntime::ExecuteSingleResource(const std::string& resObjJson, cons
         return true;
     };
 
+    auto runBufferInResEnv = [&](const std::string& code, const std::string& chunkName, int envRef) -> bool {
+        if (luaL_loadbuffer(L_, code.data(), code.size(), chunkName.c_str()) != LUA_OK) {
+            const char* err = lua_tostring(L_, -1);
+            GTAIVAdapter::Log(std::string("[LuaErr] ") + (err ? err : "load error"));
+            lua_pop(L_, 1);
+            return false;
+        }
+        lua_rawgeti(L_, LUA_REGISTRYINDEX, envRef);
+        lua_setupvalue(L_, -2, 1); // Set _ENV for this chunk
+        if (lua_pcall(L_, 0, 0, 0) != LUA_OK) {
+            const char* err = lua_tostring(L_, -1);
+            GTAIVAdapter::Log(std::string("[LuaErr] ") + (err ? err : "runtime error"));
+            adapter_.PushChatMessage("LuaErr", err ? err : "Unknown error");
+            lua_pop(L_, 1);
+            return false;
+        }
+        return true;
+    };
+
+    // Prefer encrypted FPK1 bundle in memory (cache/packs/<res>.fpack) so zero plaintext scripts sit on disk.
+    std::unordered_map<std::string, std::string> packFiles;
+    {
+        fs::path packPath = cacheRoot / "packs" / (resName + ".fpack");
+        std::error_code pec;
+        if (fs::is_regular_file(packPath, pec)) {
+            std::vector<fourm::pack::PackInputEntry> pEntries;
+            if (fourm::pack::ReadEncryptedPack(packPath, resName, pEntries)) {
+                for (auto& pe : pEntries) {
+                    std::string norm = pe.relPath;
+                    std::replace(norm.begin(), norm.end(), '\\', '/');
+                    packFiles[std::move(norm)] = std::move(pe.data);
+                }
+            }
+        }
+    }
+
     SetCurrentResource(resName);
 
     // Create isolated per-resource _ENV inheriting _G
@@ -1747,8 +1784,15 @@ bool ClientLuaRuntime::ExecuteSingleResource(const std::string& resObjJson, cons
         if (fObj.value("kind", "") != "shared_script") continue;
         std::string rel = fObj.value("path", "");
         if (rel.empty()) continue;
-        fs::path fp = cacheRoot / resName / rel;
-        if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
+        std::string normRel = rel;
+        std::replace(normRel.begin(), normRel.end(), '\\', '/');
+        auto pit = packFiles.find(normRel);
+        if (pit != packFiles.end()) {
+            if (runBufferInResEnv(pit->second, "@" + resName + "/" + normRel, envRef)) scriptsRun++;
+        } else {
+            fs::path fp = cacheRoot / resName / rel;
+            if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
+        }
     }
     // 2) client_script next (skip legacy CitizenIV GFWL sessionmanager client scripts; FourM owns UDP sessions)
     if (resName == "sessionmanager") {
@@ -1760,16 +1804,25 @@ bool ClientLuaRuntime::ExecuteSingleResource(const std::string& resObjJson, cons
         if (fObj.value("kind", "") != "client_script") continue;
         std::string rel = fObj.value("path", "");
         if (rel.empty() || rel == "natives.lua" || rel == "natives_iv.lua") continue;
-        fs::path fp = cacheRoot / resName / rel;
-        if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
+        std::string normRel = rel;
+        std::replace(normRel.begin(), normRel.end(), '\\', '/');
+        auto pit = packFiles.find(normRel);
+        if (pit != packFiles.end()) {
+            if (runBufferInResEnv(pit->second, "@" + resName + "/" + normRel, envRef)) scriptsRun++;
+        } else {
+            fs::path fp = cacheRoot / resName / rel;
+            if (fs::exists(fp) && runInResEnv(fp.string(), envRef)) scriptsRun++;
+        }
     }
     // 3) ui_page
     for (const auto& fObj : resObj["files"]) {
         if (fObj.value("kind", "") != "ui_page" || !nuiInitialized_) continue;
         std::string rel = fObj.value("path", "");
         if (rel.empty()) continue;
-        fs::path fp = cacheRoot / resName / rel;
-        if (fs::exists(fp)) {
+        std::string normRel = rel;
+        std::replace(normRel.begin(), normRel.end(), '\\', '/');
+        bool exists = (packFiles.find(normRel) != packFiles.end()) || fs::exists(cacheRoot / resName / rel);
+        if (exists) {
             if (resName == "chat") adapter_.hasHtmlChat = true;
             nui_.LoadResourcePage(resName, rel);
             uiLoaded++;
