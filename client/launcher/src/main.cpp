@@ -824,17 +824,22 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
     std::error_code ec;
     if (gtaPath.empty() || !fs::exists(cacheRoot, ec) || !fs::is_directory(cacheRoot, ec)) return;
 
-    fs::path dataDir = fs::path(gtaPath) / "common" / "data";
-    fs::path vehiclesIdePath = dataDir / "vehicles.ide";
-    fs::path handlingPath = dataDir / "handling.dat";
-    fs::path carcolsPath = dataDir / "carcols.dat";
-    fs::path imagesTxtPath = dataDir / "images.txt";
-    fs::path imgOutDir = fs::path(gtaPath) / "pc" / "models" / "cdimages";
-    fs::path imgOutPath = imgOutDir / "fourm_addons.img";
-    fs::path sigPath = imgOutDir / "fourm_addons.sig";
+    // NEVER write into GTA IV's game folder: read stock baselines read-only from GTA IV,
+    // and write all merged metadata + fourm_addons.img strictly into FourM's client cache!
+    fs::path stockDataDir = fs::path(gtaPath) / "common" / "data";
+    fs::path stockIde = stockDataDir / "vehicles.ide";
+    fs::path stockHandling = stockDataDir / "handling.dat";
+    fs::path stockCarcols = stockDataDir / "carcols.dat";
 
-    if (!fs::exists(vehiclesIdePath, ec) || !fs::exists(handlingPath, ec) ||
-        !fs::exists(carcolsPath, ec) || !fs::exists(imagesTxtPath, ec)) {
+    fs::path mergedDir = cacheRoot / "_fourm_merged";
+    fs::create_directories(mergedDir, ec);
+    fs::path vehiclesIdePath = mergedDir / "vehicles.ide";
+    fs::path handlingPath = mergedDir / "handling.dat";
+    fs::path carcolsPath = mergedDir / "carcols.dat";
+    fs::path imgOutPath = mergedDir / "fourm_addons.img";
+    fs::path sigPath = mergedDir / "fourm_addons.sig";
+
+    if (!fs::exists(stockIde, ec) || !fs::exists(stockHandling, ec) || !fs::exists(stockCarcols, ec)) {
         return;
     }
 
@@ -929,22 +934,15 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         return;
     }
 
-    // Ensure clean baseline backups before any merge.
-    EnsureBackupFile(vehiclesIdePath);
-    EnsureBackupFile(handlingPath);
-    EnsureBackupFile(carcolsPath);
-    EnsureBackupFile(imagesTxtPath);
-
     auto writeText = [](const fs::path& p, const std::string& data) {
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
         if (f.is_open()) f.write(data.data(), static_cast<std::streamsize>(data.size()));
     };
 
-    // Merge vehicles.ide from clean backup (deduplicated by model name).
+    // Merge vehicles.ide from stock GTA IV read-only into client cache (deduplicated by model name).
     int mergedIde = 0;
     {
-        fs::path bak = vehiclesIdePath; bak += ".bak_fourm";
-        std::string base = readAllText(fs::exists(bak, ec) ? bak : vehiclesIdePath);
+        std::string base = readAllText(stockIde);
         std::set<std::string> existing;
         std::istringstream iss(base);
         std::string line;
@@ -968,11 +966,10 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         writeText(vehiclesIdePath, base);
     }
 
-    // Merge handling.dat from clean backup (deduplicated by uppercase handling ID).
+    // Merge handling.dat from stock GTA IV read-only into client cache (deduplicated by uppercase handling ID).
     int mergedHandling = 0;
     {
-        fs::path bak = handlingPath; bak += ".bak_fourm";
-        std::string base = readAllText(fs::exists(bak, ec) ? bak : handlingPath);
+        std::string base = readAllText(stockHandling);
         std::set<std::string> existing;
         std::istringstream iss(base);
         std::string line;
@@ -996,11 +993,10 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         writeText(handlingPath, base);
     }
 
-    // Merge carcols.dat from clean backup (deduplicated by lowercase model name).
+    // Merge carcols.dat from stock GTA IV read-only into client cache (deduplicated by lowercase model name).
     int mergedCarcols = 0;
     {
-        fs::path bak = carcolsPath; bak += ".bak_fourm";
-        std::string base = readAllText(fs::exists(bak, ec) ? bak : carcolsPath);
+        std::string base = readAllText(stockCarcols);
         std::set<std::string> existing;
         std::istringstream iss(base);
         std::string line;
@@ -1103,20 +1099,8 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         }
     }
 
-    // Ensure images.txt mounts fourm_addons.img right after vehicles.img.
-    if (!validAssets.empty()) {
-        std::string imgTxt = readAllText(imagesTxtPath);
-        if (imgTxt.find("fourm_addons") == std::string::npos) {
-            std::string anchor = "platformimg:/models/cdimages/vehicles\t0";
-            size_t p = imgTxt.find(anchor);
-            if (p != std::string::npos) {
-                imgTxt.insert(p + anchor.size(), "\r\nplatformimg:/models/cdimages/fourm_addons\t0");
-                writeText(imagesTxtPath, imgTxt);
-            }
-        }
-    }
-
-    rt.AppendLog("[AddonStream] Merged ide=" + std::to_string(mergedIde) +
+    rt.AppendLog("[AddonStream] Cached in " + mergedDir.string() +
+                 " (GTA IV untouched) ide=" + std::to_string(mergedIde) +
                  " handling=" + std::to_string(mergedHandling) +
                  " carcols=" + std::to_string(mergedCarcols) +
                  " imgAssets=" + std::to_string(validAssets.size()) +
