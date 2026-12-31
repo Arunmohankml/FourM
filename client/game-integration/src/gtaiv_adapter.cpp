@@ -1792,12 +1792,18 @@ std::unordered_map<std::string, std::string> g_virtPathOverrides;
 bool g_virtPathHooksInstalled = false;
 
 using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using GetFileAttributesAFn = DWORD(WINAPI*)(LPCSTR);
+using GetFileAttributesWFn = DWORD(WINAPI*)(LPCWSTR);
 using GetFileAttributesExAFn = BOOL(WINAPI*)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+using GetFileAttributesExWFn = BOOL(WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
 
 CreateFileAFn g_origCreateFileA = nullptr;
+CreateFileWFn g_origCreateFileW = nullptr;
 GetFileAttributesAFn g_origGetFileAttributesA = nullptr;
+GetFileAttributesWFn g_origGetFileAttributesW = nullptr;
 GetFileAttributesExAFn g_origGetFileAttributesExA = nullptr;
+GetFileAttributesExWFn g_origGetFileAttributesExW = nullptr;
 
 std::string NormalizeVirtSuffix(const char* path) {
     if (!path || !*path) return {};
@@ -1807,6 +1813,24 @@ std::string NormalizeVirtSuffix(const char* path) {
         else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return s;
+}
+
+std::string WideToUtf8Simple(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWideSimple(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
 }
 
 const char* ResolveVirtualRedirect(const char* lpFileName, std::string& outBuf) {
@@ -1819,6 +1843,18 @@ const char* ResolveVirtualRedirect(const char* lpFileName, std::string& outBuf) 
             outBuf = target;
             return outBuf.c_str();
         }
+    }
+    return lpFileName;
+}
+
+LPCWSTR ResolveVirtualRedirectW(LPCWSTR lpFileName, std::wstring& outBuf) {
+    if (!lpFileName || !*lpFileName) return lpFileName;
+    std::string utf8 = WideToUtf8Simple(lpFileName);
+    std::string redir;
+    ResolveVirtualRedirect(utf8.c_str(), redir);
+    if (!redir.empty()) {
+        outBuf = Utf8ToWideSimple(redir);
+        if (!outBuf.empty()) return outBuf.c_str();
     }
     return lpFileName;
 }
@@ -1838,16 +1874,43 @@ HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD d
                              dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
 
+HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                               LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
+                               DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+    std::wstring redirected;
+    LPCWSTR usePath = ResolveVirtualRedirectW(lpFileName, redirected);
+    if (!redirected.empty()) {
+        static std::atomic<int> s_redirLogsW{0};
+        if (s_redirLogsW.fetch_add(1) < 12) {
+            AdapterLog("[Stream] CreateFileW redirect: " + WideToUtf8Simple(lpFileName) + " -> " + WideToUtf8Simple(usePath));
+        }
+    }
+    return g_origCreateFileW(usePath, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
 DWORD WINAPI Hook_GetFileAttributesA(LPCSTR lpFileName) {
     std::string redirected;
     const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
     return g_origGetFileAttributesA(usePath);
 }
 
+DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR lpFileName) {
+    std::wstring redirected;
+    LPCWSTR usePath = ResolveVirtualRedirectW(lpFileName, redirected);
+    return g_origGetFileAttributesW(usePath);
+}
+
 BOOL WINAPI Hook_GetFileAttributesExA(LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
     std::string redirected;
     const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
     return g_origGetFileAttributesExA(usePath, fInfoLevelId, lpFileInformation);
+}
+
+BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
+    std::wstring redirected;
+    LPCWSTR usePath = ResolveVirtualRedirectW(lpFileName, redirected);
+    return g_origGetFileAttributesExW(usePath, fInfoLevelId, lpFileInformation);
 }
 
 void InstallVirtualCacheRedirects(const std::string& cacheDir) {
@@ -1894,13 +1957,25 @@ void InstallVirtualCacheRedirects(const std::string& cacheDir) {
         MH_CreateHook(pCF, reinterpret_cast<void*>(&Hook_CreateFileA), reinterpret_cast<void**>(&g_origCreateFileA));
         MH_EnableHook(pCF);
     }
+    if (auto* pCFW = reinterpret_cast<void*>(GetProcAddress(k32, "CreateFileW"))) {
+        MH_CreateHook(pCFW, reinterpret_cast<void*>(&Hook_CreateFileW), reinterpret_cast<void**>(&g_origCreateFileW));
+        MH_EnableHook(pCFW);
+    }
     if (auto* pGA = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesA"))) {
         MH_CreateHook(pGA, reinterpret_cast<void*>(&Hook_GetFileAttributesA), reinterpret_cast<void**>(&g_origGetFileAttributesA));
         MH_EnableHook(pGA);
     }
+    if (auto* pGAW = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesW"))) {
+        MH_CreateHook(pGAW, reinterpret_cast<void*>(&Hook_GetFileAttributesW), reinterpret_cast<void**>(&g_origGetFileAttributesW));
+        MH_EnableHook(pGAW);
+    }
     if (auto* pGAX = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesExA"))) {
         MH_CreateHook(pGAX, reinterpret_cast<void*>(&Hook_GetFileAttributesExA), reinterpret_cast<void**>(&g_origGetFileAttributesExA));
         MH_EnableHook(pGAX);
+    }
+    if (auto* pGAXW = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesExW"))) {
+        MH_CreateHook(pGAXW, reinterpret_cast<void*>(&Hook_GetFileAttributesExW), reinterpret_cast<void**>(&g_origGetFileAttributesExW));
+        MH_EnableHook(pGAXW);
     }
     g_virtPathHooksInstalled = true;
     AdapterLog("[Stream] Virtual cache redirects active for " + std::to_string(added) +
