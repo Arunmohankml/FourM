@@ -791,6 +791,338 @@ void FocusEmbeddedGta() {
     if (attached) AttachThreadInput(curTid, gtaTid, FALSE);
 }
 
+std::string TrimStr(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::string ToLowerStr(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string ExtractFirstToken(const std::string& line, char extraDelim = '\0') {
+    size_t i = 0;
+    while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+    size_t start = i;
+    while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i])) && line[i] != extraDelim) ++i;
+    return line.substr(start, i - start);
+}
+
+void EnsureBackupFile(const fs::path& filePath) {
+    std::error_code ec;
+    fs::path bak = filePath;
+    bak += ".bak_fourm";
+    if (!fs::exists(bak, ec) && fs::exists(filePath, ec)) {
+        fs::copy_file(filePath, bak, fs::copy_options::none, ec);
+    }
+}
+
+void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& cacheRoot, LauncherRuntime& rt) {
+    std::error_code ec;
+    if (gtaPath.empty() || !fs::exists(cacheRoot, ec) || !fs::is_directory(cacheRoot, ec)) return;
+
+    fs::path dataDir = fs::path(gtaPath) / "common" / "data";
+    fs::path vehiclesIdePath = dataDir / "vehicles.ide";
+    fs::path handlingPath = dataDir / "handling.dat";
+    fs::path carcolsPath = dataDir / "carcols.dat";
+    fs::path imagesTxtPath = dataDir / "images.txt";
+    fs::path imgOutDir = fs::path(gtaPath) / "pc" / "models" / "cdimages";
+    fs::path imgOutPath = imgOutDir / "fourm_addons.img";
+    fs::path sigPath = imgOutDir / "fourm_addons.sig";
+
+    if (!fs::exists(vehiclesIdePath, ec) || !fs::exists(handlingPath, ec) ||
+        !fs::exists(carcolsPath, ec) || !fs::exists(imagesTxtPath, ec)) {
+        return;
+    }
+
+    // Collect CitizenIV-style addon metadata + RSC5 .wft/.wtd stream assets across cached resources.
+    std::vector<std::pair<std::string, std::string>> ideEntries;
+    std::vector<std::pair<std::string, std::string>> handlingEntries;
+    std::vector<std::pair<std::string, std::string>> carcolsEntries;
+    std::map<std::string, fs::path> streamAssets;
+
+    auto readAllText = [](const fs::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        if (!f.is_open()) return {};
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+
+    for (const auto& resEntry : fs::directory_iterator(cacheRoot, ec)) {
+        if (!resEntry.is_directory(ec)) continue;
+        fs::path resDir = resEntry.path();
+
+        // 1. vehicles.ide (lines between "cars" and "end")
+        fs::path resIde = resDir / "vehicles.ide";
+        if (fs::exists(resIde, ec)) {
+            std::istringstream iss(readAllText(resIde));
+            std::string line;
+            bool inCars = false;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::string t = TrimStr(line);
+                if (t.empty() || t[0] == '#') continue;
+                std::string low = ToLowerStr(t);
+                if (low == "cars") { inCars = true; continue; }
+                if (low == "end") { inCars = false; continue; }
+                if (!inCars && t.find(',') == std::string::npos) continue;
+                std::string key = ToLowerStr(ExtractFirstToken(t, ','));
+                if (!key.empty()) ideEntries.emplace_back(key, t);
+            }
+        }
+
+        // 2. handling.dat (vehicle lines starting with identifier followed by float mass)
+        fs::path resHandling = resDir / "handling.dat";
+        if (fs::exists(resHandling, ec)) {
+            std::istringstream iss(readAllText(resHandling));
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::string t = TrimStr(line);
+                if (t.empty() || t[0] == ';' || t[0] == '#' || t[0] == '!' || t[0] == '$' || t[0] == '%' || t[0] == '^') continue;
+                std::string key = ExtractFirstToken(t);
+                if (key.empty() || !std::isalpha(static_cast<unsigned char>(key[0]))) continue;
+                std::string rest = TrimStr(t.substr(key.size()));
+                if (rest.empty() || (!std::isdigit(static_cast<unsigned char>(rest[0])) && rest[0] != '-')) continue;
+                std::string upKey = key;
+                for (char& c : upKey) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                handlingEntries.emplace_back(upKey, t);
+            }
+        }
+
+        // 3. carcols.dat (lines inside "car" / "car3" ... "end")
+        fs::path resCarcols = resDir / "carcols.dat";
+        if (fs::exists(resCarcols, ec)) {
+            std::istringstream iss(readAllText(resCarcols));
+            std::string line;
+            bool inCar = false;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::string t = TrimStr(line);
+                if (t.empty() || t[0] == '#') continue;
+                std::string low = ToLowerStr(t);
+                if (low == "car" || low == "car3" || low == "car4") { inCar = true; continue; }
+                if (low == "col") { inCar = false; continue; }
+                if (low == "end") { inCar = false; continue; }
+                if (!inCar) continue;
+                std::string key = ToLowerStr(ExtractFirstToken(t, ','));
+                if (!key.empty()) carcolsEntries.emplace_back(key, t);
+            }
+        }
+
+        // 4. stream/*.wft / *.wtd
+        fs::path streamDir = resDir / "stream";
+        if (fs::exists(streamDir, ec) && fs::is_directory(streamDir, ec)) {
+            for (const auto& fe : fs::recursive_directory_iterator(streamDir, ec)) {
+                if (!fe.is_regular_file(ec)) continue;
+                std::string ext = ToLowerStr(fe.path().extension().string());
+                if (ext != ".wft" && ext != ".wtd") continue;
+                std::string fname = ToLowerStr(fe.path().filename().string());
+                streamAssets[fname] = fe.path();
+            }
+        }
+    }
+
+    if (ideEntries.empty() && handlingEntries.empty() && carcolsEntries.empty() && streamAssets.empty()) {
+        return;
+    }
+
+    // Ensure clean baseline backups before any merge.
+    EnsureBackupFile(vehiclesIdePath);
+    EnsureBackupFile(handlingPath);
+    EnsureBackupFile(carcolsPath);
+    EnsureBackupFile(imagesTxtPath);
+
+    auto writeText = [](const fs::path& p, const std::string& data) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (f.is_open()) f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    };
+
+    // Merge vehicles.ide from clean backup (deduplicated by model name).
+    int mergedIde = 0;
+    {
+        fs::path bak = vehiclesIdePath; bak += ".bak_fourm";
+        std::string base = readAllText(fs::exists(bak, ec) ? bak : vehiclesIdePath);
+        std::set<std::string> existing;
+        std::istringstream iss(base);
+        std::string line;
+        while (std::getline(iss, line)) {
+            std::string t = TrimStr(line);
+            if (!t.empty() && t[0] != '#') existing.insert(ToLowerStr(ExtractFirstToken(t, ',')));
+        }
+        std::string toAdd;
+        for (const auto& [k, v] : ideEntries) {
+            if (existing.insert(k).second) { toAdd += v + "\r\n"; ++mergedIde; }
+        }
+        if (!toAdd.empty()) {
+            size_t endPos = base.rfind("\nend");
+            if (endPos == std::string::npos) endPos = base.rfind("end");
+            if (endPos != std::string::npos) {
+                base.insert(endPos + (base[endPos] == '\n' ? 0 : 0), "\r\n" + toAdd);
+            } else {
+                base += "\r\n" + toAdd;
+            }
+        }
+        writeText(vehiclesIdePath, base);
+    }
+
+    // Merge handling.dat from clean backup (deduplicated by uppercase handling ID).
+    int mergedHandling = 0;
+    {
+        fs::path bak = handlingPath; bak += ".bak_fourm";
+        std::string base = readAllText(fs::exists(bak, ec) ? bak : handlingPath);
+        std::set<std::string> existing;
+        std::istringstream iss(base);
+        std::string line;
+        while (std::getline(iss, line)) {
+            std::string t = TrimStr(line);
+            if (!t.empty() && t[0] != ';') {
+                std::string k = ExtractFirstToken(t);
+                for (char& c : k) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                existing.insert(k);
+            }
+        }
+        std::string toAdd;
+        for (const auto& [k, v] : handlingEntries) {
+            if (existing.insert(k).second) { toAdd += v + "\r\n"; ++mergedHandling; }
+        }
+        if (!toAdd.empty()) {
+            size_t endPos = base.find("; >");
+            if (endPos != std::string::npos) base.insert(endPos, toAdd);
+            else base += "\r\n" + toAdd;
+        }
+        writeText(handlingPath, base);
+    }
+
+    // Merge carcols.dat from clean backup (deduplicated by lowercase model name).
+    int mergedCarcols = 0;
+    {
+        fs::path bak = carcolsPath; bak += ".bak_fourm";
+        std::string base = readAllText(fs::exists(bak, ec) ? bak : carcolsPath);
+        std::set<std::string> existing;
+        std::istringstream iss(base);
+        std::string line;
+        bool inCar = false;
+        while (std::getline(iss, line)) {
+            std::string t = TrimStr(line);
+            std::string low = ToLowerStr(t);
+            if (low == "car" || low == "car3" || low == "car4") { inCar = true; continue; }
+            if (low == "end" || low == "col") { inCar = false; continue; }
+            if (inCar && !t.empty() && t[0] != '#') existing.insert(ToLowerStr(ExtractFirstToken(t, ',')));
+        }
+        std::string toAdd;
+        for (const auto& [k, v] : carcolsEntries) {
+            if (existing.insert(k).second) { toAdd += v + "\r\n"; ++mergedCarcols; }
+        }
+        if (!toAdd.empty()) {
+            size_t carPos = base.find("\ncar\n");
+            if (carPos == std::string::npos) carPos = base.find("\ncar\r\n");
+            if (carPos == std::string::npos) carPos = base.find("\ncar3\n");
+            if (carPos == std::string::npos) carPos = base.find("\ncar3\r\n");
+            size_t endPos = (carPos != std::string::npos) ? base.find("\nend", carPos) : std::string::npos;
+            if (endPos != std::string::npos) base.insert(endPos + 1, toAdd);
+            else base += "\r\n" + toAdd;
+        }
+        writeText(carcolsPath, base);
+    }
+
+    // Build unencrypted GTA IV IMG v3 archive pc\models\cdimages\fourm_addons.img for RSC5 assets.
+    struct ImgAsset { std::string name; fs::path path; uint64_t size; uint32_t ver; uint32_t flags; };
+    std::vector<ImgAsset> validAssets;
+    std::ostringstream sigOss;
+    for (const auto& [fname, fpath] : streamAssets) {
+        std::ifstream f(fpath, std::ios::binary);
+        if (!f.is_open()) continue;
+        uint32_t hdr[3] = {};
+        f.read(reinterpret_cast<char*>(hdr), 12);
+        if (f.gcount() != 12 || hdr[0] != 0x05435352u) continue; // Only valid RSC5
+        uint64_t sz = fs::file_size(fpath, ec);
+        if (ec || sz == 0 || sz > 64ULL * 1024 * 1024) continue;
+        validAssets.push_back({fname, fpath, sz, hdr[1] & 0xFFu, hdr[2]});
+        sigOss << fname << ':' << sz << ':' << hdr[1] << ':' << hdr[2] << '\n';
+    }
+
+    std::string newSig = sigOss.str();
+    std::string oldSig = fs::exists(sigPath, ec) ? readAllText(sigPath) : "";
+    bool builtImg = false;
+    if (!validAssets.empty() && (newSig != oldSig || !fs::exists(imgOutPath, ec))) {
+        std::string namesBlob;
+        for (const auto& a : validAssets) { namesBlob += a.name; namesBlob.push_back('\0'); }
+        uint32_t tocSize = static_cast<uint32_t>(validAssets.size() * 16 + namesBlob.size());
+        uint32_t headerAndToc = 20u + tocSize;
+        uint32_t dataStartSector = (headerAndToc + 2047u) / 2048u;
+        uint32_t curSector = dataStartSector;
+
+        struct ImgHdr { uint32_t magic, ver, count, tocSize; uint16_t entrySize, flags; };
+        struct ImgEnt { uint32_t flags, resType, offsetSector; uint16_t blocks, padField; };
+        ImgHdr imgHdr{0xA94E2A52u, 3u, static_cast<uint32_t>(validAssets.size()), tocSize, 16u, 0u};
+        std::vector<ImgEnt> entries;
+        entries.reserve(validAssets.size());
+        for (const auto& a : validAssets) {
+            uint32_t sectors = static_cast<uint32_t>((a.size + 2047ULL) / 2048ULL);
+            uint32_t padBytes = sectors * 2048u - static_cast<uint32_t>(a.size);
+            entries.push_back({a.flags, a.ver, curSector, static_cast<uint16_t>(sectors), static_cast<uint16_t>((padBytes & 0x07FFu) | 0x2000u)});
+            curSector += sectors;
+        }
+
+        fs::path tmpImg = imgOutPath; tmpImg += ".tmp";
+        std::ofstream out(tmpImg, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            out.write(reinterpret_cast<const char*>(&imgHdr), sizeof(imgHdr));
+            out.write(reinterpret_cast<const char*>(entries.data()), static_cast<std::streamsize>(entries.size() * sizeof(ImgEnt)));
+            out.write(namesBlob.data(), static_cast<std::streamsize>(namesBlob.size()));
+            uint64_t pos = static_cast<uint64_t>(out.tellp());
+            uint64_t target = static_cast<uint64_t>(dataStartSector) * 2048ULL;
+            if (pos < target) {
+                std::string pad(static_cast<size_t>(target - pos), '\0');
+                out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            std::vector<char> buf(65536);
+            for (const auto& a : validAssets) {
+                std::ifstream in(a.path, std::ios::binary);
+                while (in.good()) {
+                    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                    std::streamsize got = in.gcount();
+                    if (got > 0) out.write(buf.data(), got);
+                }
+                uint32_t sectors = static_cast<uint32_t>((a.size + 2047ULL) / 2048ULL);
+                uint32_t padBytes = sectors * 2048u - static_cast<uint32_t>(a.size);
+                if (padBytes > 0) {
+                    std::string pad(padBytes, '\0');
+                    out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+                }
+            }
+            out.close();
+            fs::rename(tmpImg, imgOutPath, ec);
+            if (!ec) {
+                writeText(sigPath, newSig);
+                builtImg = true;
+            }
+        }
+    }
+
+    // Ensure images.txt mounts fourm_addons.img right after vehicles.img.
+    if (!validAssets.empty()) {
+        std::string imgTxt = readAllText(imagesTxtPath);
+        if (imgTxt.find("fourm_addons") == std::string::npos) {
+            std::string anchor = "platformimg:/models/cdimages/vehicles\t0";
+            size_t p = imgTxt.find(anchor);
+            if (p != std::string::npos) {
+                imgTxt.insert(p + anchor.size(), "\r\nplatformimg:/models/cdimages/fourm_addons\t0");
+                writeText(imagesTxtPath, imgTxt);
+            }
+        }
+    }
+
+    rt.AppendLog("[AddonStream] Merged ide=" + std::to_string(mergedIde) +
+                 " handling=" + std::to_string(mergedHandling) +
+                 " carcols=" + std::to_string(mergedCarcols) +
+                 " imgAssets=" + std::to_string(validAssets.size()) +
+                 (builtImg ? " (rebuilt fourm_addons.img)" : " (cached)"));
+}
+
 bool LaunchInjectorCaptureGta(const GtaInstallInfo& gta, const fs::path& exeDir, bool hidden, DWORD& outPid, bool& outNeedsElevation, std::string& outErr) {
     fs::path inj = fs::exists(exeDir / "FourMInjector.exe") ? (exeDir / "FourMInjector.exe") : (exeDir / "../x86/FourMInjector.exe");
     fs::path dll = fs::exists(exeDir / "FourMClient.dll") ? (exeDir / "FourMClient.dll") : (exeDir / "../x86/FourMClient.dll");
@@ -1804,6 +2136,7 @@ int main(int argc, char** argv) {
                                 WriteGtaCommandlineFile(gta.path, rt.cfg.lastGtaWidth, rt.cfg.lastGtaHeight,
                                                         rt.cfg.displayMode, rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
                             }
+                            BuildAddonStreamingFromCache(gta.path, cacheRoot, rt);
                             DWORD pid = 0;
                             bool needsElev = false;
                             std::string errMsg;

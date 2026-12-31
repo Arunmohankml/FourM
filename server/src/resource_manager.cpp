@@ -1152,9 +1152,9 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
             std::string ext = std::filesystem::path(normRel).extension().string();
             for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             if (ext == ".img" || ext == ".rpf" || ext == ".wdr" ||
-                ext == ".wdd" || ext == ".wbn" || ext == ".wbd" || ext == ".ide" || ext == ".dat" ||
-                ext == ".ipl" || ext == ".xml") {
-                return; // Skip heavy map/archive/config binaries; stream custom .wft/.wtd models & UI assets
+                ext == ".wdd" || ext == ".wbn" || ext == ".wbd" ||
+                ext == ".ipl") {
+                return; // Skip heavy map/archive binaries; stream custom .wft/.wtd, vehicle metadata (.ide/.dat/.xml) & UI assets
             }
         }
         std::filesystem::path fp = resDir / normRel;
