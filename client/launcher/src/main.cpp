@@ -2229,15 +2229,61 @@ int main(int argc, char** argv) {
                                 syncState.cacheDir = cacheRoot.string();
                             }
 
+                            // Load fast client-side file index so unchanged 400 MB+ car packs skip re-hashing!
+                            fs::path clientIdxPath = cacheRoot / "client_index.json";
+                            nlohmann::json clientIdx = nlohmann::json::object();
+                            if (fs::exists(clientIdxPath, ec)) {
+                                try {
+                                    std::ifstream cif(clientIdxPath);
+                                    if (cif.is_open()) cif >> clientIdx;
+                                    if (!clientIdx.is_object()) clientIdx = nlohmann::json::object();
+                                } catch (...) { clientIdx = nlohmann::json::object(); }
+                            }
+                            bool clientIdxDirty = false;
+
                             int downloaded = 0, cached = 0, doneFiles = 0;
                             for (const auto& resObj : resArr) {
                                 std::string resName = resObj.value("name", "");
                                 if (resName.empty() || resName == "." || resName == ".." ||
                                     resName.find_first_of("/\\:") != std::string::npos || !resObj.contains("files"))
                                     throw std::runtime_error("Invalid resource name");
+
+                                // Sync encrypted FPK1 bundle into cache/packs/<res>.fpack when server advertises one.
+                                uint64_t packHash = resObj.value("packHash", uint64_t(0));
+                                uint64_t packSize = resObj.value("packSize", uint64_t(0));
+                                if (packHash != 0 && packSize > 0) {
+                                    fs::path packFile = cacheRoot / "packs" / (resName + ".fpack");
+                                    std::string pKey = "pack:" + resName;
+                                    bool packCached = false;
+                                    if (fs::exists(packFile, ec) && clientIdx.contains(pKey) && clientIdx[pKey].is_object()) {
+                                        if (clientIdx[pKey].value("s", uint64_t(0)) == packSize &&
+                                            clientIdx[pKey].value("h", uint64_t(0)) == packHash) {
+                                            packCached = true;
+                                        }
+                                    }
+                                    if (!packCached) {
+                                        std::string packBytes;
+                                        if (HttpGetRaw(host, port, "/files/" + resName + "/__pack__.fpack", packBytes)) {
+                                            uint64_t ph = 14695981039346656037ULL;
+                                            for (unsigned char ch : packBytes) { ph ^= ch; ph *= 1099511628211ULL; }
+                                            if (ph == packHash) {
+                                                fs::create_directories(packFile.parent_path(), ec);
+                                                std::ofstream pout(packFile, std::ios::binary | std::ios::trunc);
+                                                pout.write(packBytes.data(), static_cast<std::streamsize>(packBytes.size()));
+                                                pout.close();
+                                                if (pout) {
+                                                    clientIdx[pKey] = {{"s", packSize}, {"h", packHash}};
+                                                    clientIdxDirty = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 for (const auto& fObj : resObj["files"]) {
                                     std::string rel = fObj.value("path", "");
                                     uint64_t expectedHash = fObj.value("hash", uint64_t(0));
+                                    uint64_t expectedSize = fObj.value("size", uint64_t(0));
                                     {
                                         std::lock_guard<std::mutex> lk(syncMutex);
                                         syncState.currentResource = resName;
@@ -2248,13 +2294,32 @@ int main(int argc, char** argv) {
                                         throw std::runtime_error("Invalid resource file path");
                                     {
                                         fs::path localFile = cacheRoot / resName / rel;
+                                        std::string idxKey = resName + "/" + rel;
                                         bool match = false;
-                                        if (fs::exists(localFile)) {
-                                            std::ifstream lf(localFile, std::ios::binary);
-                                            std::string existing((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
-                                            uint64_t h = 14695981039346656037ULL;
-                                            for (unsigned char ch : existing) { h ^= ch; h *= 1099511628211ULL; }
-                                            if (h == expectedHash) match = true;
+                                        if (fs::exists(localFile, ec)) {
+                                            uint64_t localSize = fs::file_size(localFile, ec);
+                                            auto localMt = fs::last_write_time(localFile, ec);
+                                            int64_t localMtTicks = ec ? 0 : static_cast<int64_t>(localMt.time_since_epoch().count());
+                                            if (clientIdx.contains(idxKey) && clientIdx[idxKey].is_object() &&
+                                                clientIdx[idxKey].value("s", uint64_t(0)) == localSize &&
+                                                clientIdx[idxKey].value("m", int64_t(0)) == localMtTicks &&
+                                                clientIdx[idxKey].value("h", uint64_t(0)) == expectedHash) {
+                                                match = true;
+                                            } else if (expectedSize == 0 || localSize == expectedSize) {
+                                                std::ifstream lf(localFile, std::ios::binary);
+                                                uint64_t h = 14695981039346656037ULL;
+                                                char buf[65536];
+                                                while (lf.good()) {
+                                                    lf.read(buf, sizeof(buf));
+                                                    std::streamsize got = lf.gcount();
+                                                    for (std::streamsize i = 0; i < got; ++i) { h ^= static_cast<unsigned char>(buf[i]); h *= 1099511628211ULL; }
+                                                }
+                                                if (h == expectedHash) {
+                                                    match = true;
+                                                    clientIdx[idxKey] = {{"s", localSize}, {"m", localMtTicks}, {"h", h}};
+                                                    clientIdxDirty = true;
+                                                }
+                                            }
                                         }
                                         if (match) {
                                             cached++;
@@ -2269,6 +2334,10 @@ int main(int argc, char** argv) {
                                                 outF.write(fileBytes.data(), static_cast<std::streamsize>(fileBytes.size()));
                                                 outF.close();
                                                 if (!outF) throw std::runtime_error("Resource write failed");
+                                                auto mt = fs::last_write_time(localFile, ec);
+                                                int64_t mtTicks = ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
+                                                clientIdx[idxKey] = {{"s", fileBytes.size()}, {"m", mtTicks}, {"h", h}};
+                                                clientIdxDirty = true;
                                                 downloaded++;
                                             } else throw std::runtime_error("Resource download failed");
                                         }
@@ -2281,6 +2350,15 @@ int main(int argc, char** argv) {
                                         syncState.cached = cached;
                                     }
                                 }
+                            }
+
+                            if (clientIdxDirty) {
+                                fs::path tmpIdx = clientIdxPath; tmpIdx += ".tmp";
+                                std::ofstream coutF(tmpIdx, std::ios::binary | std::ios::trunc);
+                                std::string dumped = clientIdx.dump();
+                                coutF.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+                                coutF.close();
+                                fs::rename(tmpIdx, clientIdxPath, ec);
                             }
 
                             std::ofstream mf(cacheRoot / "resources_manifest.json", std::ios::binary);

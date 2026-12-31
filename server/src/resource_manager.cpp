@@ -1575,11 +1575,35 @@ std::string ResourceManager::BuildResourcesJson() const {
                 {"hash", f.fnv1a64}
             });
         }
-        arr.push_back({
+        std::filesystem::path packPath = g_hashCachePath.empty()
+            ? std::filesystem::path("cache") / "packs" / (name + ".fpack")
+            : g_hashCachePath.parent_path() / "packs" / (name + ".fpack");
+        uint64_t packSize = 0, packHash = 0;
+        std::error_code pec;
+        if (std::filesystem::is_regular_file(packPath, pec)) {
+            packSize = std::filesystem::file_size(packPath, pec);
+            std::ifstream pf(packPath, std::ios::binary);
+            if (pf.is_open()) {
+                uint64_t h = 14695981039346656037ULL;
+                char buf[65536];
+                while (pf.good()) {
+                    pf.read(buf, sizeof(buf));
+                    std::streamsize got = pf.gcount();
+                    for (std::streamsize i = 0; i < got; ++i) { h ^= static_cast<unsigned char>(buf[i]); h *= 1099511628211ULL; }
+                }
+                packHash = h;
+            }
+        }
+        nlohmann::json entry = {
             {"name", name},
             {"game", m.game},
             {"files", files}
-        });
+        };
+        if (packSize > 0 && packHash != 0) {
+            entry["packSize"] = packSize;
+            entry["packHash"] = packHash;
+        }
+        arr.push_back(std::move(entry));
     }
     return arr.dump();
 }
@@ -1610,6 +1634,16 @@ bool ResourceManager::ReadStreamedFile(const std::string& resourceName, const st
     if (relPath.find("..") != std::string::npos || relPath.empty()) return false;
     auto it = resources_.find(resourceName);
     if (it == resources_.end() || !it->second.loaded) return false;
+
+    if (relPath == "__pack__.fpack") {
+        std::filesystem::path packPath = g_hashCachePath.empty()
+            ? std::filesystem::path("cache") / "packs" / (resourceName + ".fpack")
+            : g_hashCachePath.parent_path() / "packs" / (resourceName + ".fpack");
+        std::ifstream pf(packPath, std::ios::binary);
+        if (!pf.is_open()) return false;
+        outBytes.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        return !outBytes.empty();
+    }
 
     for (const auto& entry : it->second.streamedEntries) {
         if (entry.relativePath == relPath) {
