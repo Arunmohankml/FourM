@@ -1929,7 +1929,28 @@ void TryRegisterEarlyCacheFromConnectJson() {
         q2 = text.find('"', q2 + 1);
     }
     if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1 + 1) {
-        AdapterLog("[Stream] Early cache check: cacheDir empty in fourm_connect.json");
+        AdapterLog("[Stream] Early cache check: cacheDir empty in fourm_connect.json, checking DLL sibling cache/");
+        // Fallback: locate <FourMClient.dll dir>\cache\<any>\_fourm_merged directly!
+        HMODULE selfMod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&TryRegisterEarlyCacheFromConnectJson), &selfMod) && selfMod) {
+            wchar_t dllBuf[MAX_PATH] = {};
+            if (GetModuleFileNameW(selfMod, dllBuf, MAX_PATH)) {
+                std::error_code ec;
+                std::filesystem::path cBase = std::filesystem::path(dllBuf).parent_path() / "cache";
+                if (std::filesystem::is_directory(cBase, ec)) {
+                    for (const auto& ent : std::filesystem::directory_iterator(cBase, ec)) {
+                        if (ent.is_directory(ec) && std::filesystem::is_directory(ent.path() / "_fourm_merged", ec)) {
+                            std::string found = ent.path().string();
+                            AdapterLog("[Stream] Early cache fallback found: " + found);
+                            InstallVirtualCacheRedirects(found);
+                            GTAIVAdapter::RegisterStreamedAssets(found);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
     std::string raw = text.substr(q1 + 1, q2 - q1 - 1);
