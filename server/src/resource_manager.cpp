@@ -1,4 +1,5 @@
 #include "fourm_server/resource_manager.hpp"
+#include "fourm/packfile.hpp"
 #include <chrono>
 #include "fourm_server/server.hpp"
 #include "fourm_server/logger.hpp"
@@ -1293,6 +1294,30 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
     if (cacheDirty) {
         std::lock_guard<std::mutex> lk(g_hashCacheMutex);
         SaveHashCacheLocked();
+    }
+
+    // Build encrypted .fpack bundle in cache/packs/<name>.fpack for client scripts, UI & metadata
+    // whenever files change or the pack does not exist yet (keeps .wft/.wtd loose for native fourm_addons.img).
+    {
+        std::filesystem::path serverRoot = std::filesystem::path(resourcesRoot).parent_path();
+        if (serverRoot.empty()) serverRoot = ".";
+        std::filesystem::path packPath = serverRoot / "cache" / "packs" / (name + ".fpack");
+        std::error_code ec;
+        if (cacheDirty || !std::filesystem::exists(packPath, ec)) {
+            std::vector<fourm::pack::PackInputEntry> packEntries;
+            for (const auto& se : m.streamedEntries) {
+                std::string ext = std::filesystem::path(se.relativePath).extension().string();
+                for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (ext == ".wft" || ext == ".wtd") continue;
+                std::ifstream pf(resDir / se.relativePath, std::ios::binary);
+                if (!pf.is_open()) continue;
+                std::string data((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                packEntries.push_back({se.relativePath, std::move(data), se.fnv1a64});
+            }
+            if (!packEntries.empty()) {
+                fourm::pack::WriteEncryptedPack(packPath, name, packEntries);
+            }
+        }
     }
 
     // Register global exports[resourceName][fnName] wrappers
