@@ -2365,6 +2365,14 @@ int main(int argc, char** argv) {
                             mf << resManifestRaw;
                             mf.close();
                             if (!mf) throw std::runtime_error("Manifest write failed");
+                            {
+                                std::string gp;
+                                {
+                                    std::lock_guard<std::mutex> clk(rt.stateMutex);
+                                    gp = AutoDetectGtaIV(rt.cfg.gtaPath).path;
+                                }
+                                BuildAddonStreamingFromCache(gp, cacheRoot, rt);
+                            }
                             std::lock_guard<std::mutex> lk(syncMutex);
                             syncState.active = false;
                             syncState.done = true;
