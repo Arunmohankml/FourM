@@ -16,6 +16,62 @@ extern "C" {
 namespace fourm::server {
 
 namespace {
+struct CachedFileMeta {
+    uint64_t size = 0;
+    int64_t mtimeTicks = 0;
+    uint64_t hash = 0;
+};
+
+std::mutex g_hashCacheMutex;
+std::unordered_map<std::string, CachedFileMeta> g_hashCache;
+std::filesystem::path g_hashCachePath;
+bool g_hashCacheLoaded = false;
+
+void EnsureHashCacheLoaded(const std::filesystem::path& resourcesRoot) {
+    if (g_hashCacheLoaded) return;
+    g_hashCacheLoaded = true;
+    std::filesystem::path serverRoot = resourcesRoot.parent_path();
+    if (serverRoot.empty()) serverRoot = ".";
+    g_hashCachePath = serverRoot / "cache" / "resource_index.json";
+    std::ifstream in(g_hashCachePath);
+    if (!in.is_open()) return;
+    try {
+        nlohmann::json j;
+        in >> j;
+        if (!j.is_object()) return;
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (!it.value().is_object()) continue;
+            CachedFileMeta meta;
+            meta.size = it.value().value("s", uint64_t(0));
+            meta.mtimeTicks = it.value().value("m", int64_t(0));
+            meta.hash = it.value().value("h", uint64_t(0));
+            if (meta.hash != 0) g_hashCache[it.key()] = meta;
+        }
+        Logger::Log(LogLevel::Info, "Resource",
+                    "Loaded persistent resource index cache (" + std::to_string(g_hashCache.size()) + " entries)");
+    } catch (...) {
+        g_hashCache.clear();
+    }
+}
+
+void SaveHashCacheLocked() {
+    if (g_hashCachePath.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(g_hashCachePath.parent_path(), ec);
+    nlohmann::json j = nlohmann::json::object();
+    for (const auto& [key, meta] : g_hashCache) {
+        j[key] = {{"s", meta.size}, {"m", meta.mtimeTicks}, {"h", meta.hash}};
+    }
+    std::filesystem::path tmp = g_hashCachePath;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    std::string dumped = j.dump();
+    out.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+    out.close();
+    std::filesystem::rename(tmp, g_hashCachePath, ec);
+}
+
 ResourceManager* GetRM(lua_State* L) {
     lua_getfield(L, LUA_REGISTRYINDEX, "__fourm_rm");
     auto* rm = static_cast<ResourceManager*>(lua_touserdata(L, -1));
@@ -1141,6 +1197,13 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
     m.loaded = ok;
     m.failed = !ok;
 
+    bool cacheDirty = false;
+    size_t cacheHits = 0, cacheMisses = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_hashCacheMutex);
+        EnsureHashCacheLoaded(std::filesystem::path(resourcesRoot));
+    }
+
     auto indexStreamEntry = [&](const std::string& relPath, const std::string& kind, const std::string& dataType) {
         if (relPath.find("..") != std::string::npos) return;
         std::string normRel = relPath;
@@ -1148,9 +1211,9 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
         for (const auto& existing : m.streamedEntries) {
             if (existing.relativePath == normRel) return;
         }
+        std::string ext = std::filesystem::path(normRel).extension().string();
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (kind == "stream_file" || kind == "data_file") {
-            std::string ext = std::filesystem::path(normRel).extension().string();
-            for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             if (ext == ".img" || ext == ".rpf" || ext == ".wdr" ||
                 ext == ".wdd" || ext == ".wbn" || ext == ".wbd" ||
                 ext == ".ipl") {
@@ -1158,15 +1221,53 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
             }
         }
         std::filesystem::path fp = resDir / normRel;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(fp, ec)) return;
+        uint64_t fsize = std::filesystem::file_size(fp, ec);
+        if (ec) return;
+        auto mtime = std::filesystem::last_write_time(fp, ec);
+        int64_t mtimeTicks = ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+
+        std::string cacheKey = name + "/" + normRel;
+        {
+            std::lock_guard<std::mutex> lk(g_hashCacheMutex);
+            auto it = g_hashCache.find(cacheKey);
+            if (it != g_hashCache.end() && it->second.size == fsize && it->second.mtimeTicks == mtimeTicks && it->second.hash != 0) {
+                m.streamedEntries.push_back({normRel, kind, dataType, static_cast<size_t>(fsize), it->second.hash});
+                ++cacheHits;
+                return;
+            }
+        }
+
+        // Cache miss: stream-hash in 64KB chunks (zero giant RAM allocation for large .wft/.wtd files).
         std::ifstream bf(fp, std::ios::binary);
         if (!bf.is_open()) return;
-        std::string bytes((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
         uint64_t h = 14695981039346656037ULL;
-        for (unsigned char c : bytes) {
-            h ^= c;
-            h *= 1099511628211ULL;
+        char buf[65536];
+        bool checkedHeader = false;
+        while (bf.good()) {
+            bf.read(buf, sizeof(buf));
+            std::streamsize got = bf.gcount();
+            if (got <= 0) break;
+            if (!checkedHeader && (ext == ".wft" || ext == ".wtd")) {
+                checkedHeader = true;
+                if (got < 12 || buf[0] != 'R' || buf[1] != 'S' || buf[2] != 'C' || static_cast<unsigned char>(buf[3]) != 0x05) {
+                    Logger::Log(LogLevel::Warn, "Resource",
+                                "Invalid RSC5 header in '" + cacheKey + "' (may fail to load in GTA IV)");
+                }
+            }
+            for (std::streamsize i = 0; i < got; ++i) {
+                h ^= static_cast<unsigned char>(buf[i]);
+                h *= 1099511628211ULL;
+            }
         }
-        m.streamedEntries.push_back({normRel, kind, dataType, bytes.size(), h});
+        {
+            std::lock_guard<std::mutex> lk(g_hashCacheMutex);
+            g_hashCache[cacheKey] = {fsize, mtimeTicks, h};
+        }
+        cacheDirty = true;
+        ++cacheMisses;
+        m.streamedEntries.push_back({normRel, kind, dataType, static_cast<size_t>(fsize), h});
     };
     for (const auto& s : m.clientScripts) indexStreamEntry(s, "client_script", "");
     for (const auto& s : m.sharedScripts) indexStreamEntry(s, "shared_script", "");
@@ -1189,6 +1290,10 @@ bool ResourceManager::EnsureResource(const std::string& resourcesRoot, const std
         }
     }
     for (const auto& [dtype, path] : m.dataFiles) indexStreamEntry(path, "data_file", dtype);
+    if (cacheDirty) {
+        std::lock_guard<std::mutex> lk(g_hashCacheMutex);
+        SaveHashCacheLocked();
+    }
 
     // Register global exports[resourceName][fnName] wrappers
     if (!m.serverExports.empty() && L_) {
