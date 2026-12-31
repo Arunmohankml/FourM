@@ -21,6 +21,7 @@
             <button class="nav-btn" data-view="favorites">Favorites</button>
             <button class="nav-btn" data-view="direct">Direct Connect</button>
             <button class="nav-btn" data-view="host">Host Server</button>
+            <button class="nav-btn" data-view="mods">Mods</button>
             <button class="nav-btn" data-view="settings">Settings</button>
             <button class="nav-btn" data-view="logs">Logs</button>
         </nav>
@@ -128,6 +129,30 @@
                     <button class="btn-primary" id="btnCreateServer">Generate server.cfg &amp; Start Server</button>
                 </div>
                 <div id="hostResult" class="probe-box"></div>
+            </div>
+        </section>
+
+        <section id="view-mods" class="view">
+            <div class="card">
+                <h3>Client Mods</h3>
+                <div class="server-card" style="display:flex;flex-direction:column;gap:12px;padding:16px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+                        <div>
+                            <div style="font-size:16px;font-weight:700;">GTAIV.EFLC.FusionFix <span id="ffStatusBadge" class="gta-pill" style="margin-left:8px;font-size:11px;">Checking...</span></div>
+                            <div style="font-size:12px;color:#94a3b8;margin-top:4px;">ThirteenAG's official GTA IV / EFLC FusionFix (shaders, shadows, console lighting, 60 FPS fixes, Ultimate ASI Loader). Stored in FourM launcher <code>mods/FusionFix/</code>.</div>
+                        </div>
+                    </div>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
+                        <input type="checkbox" id="chkAutoFusionFix" />
+                        Auto-download &amp; enable FusionFix when joining a server in FourM
+                    </label>
+                    <div class="btn-row" style="flex-wrap:wrap;">
+                        <button class="btn-primary" id="btnInstallFusionFix">Install / Update FusionFix</button>
+                        <button class="btn-secondary" id="btnToggleFusionFix">Enable / Disable</button>
+                        <button class="btn-secondary" id="btnUninstallFusionFix" style="border-color:#ef4444;color:#fca5a5;">Uninstall FusionFix</button>
+                    </div>
+                    <div id="ffStatusDetail" class="probe-box" style="margin-top:4px;">Checking FusionFix status...</div>
+                </div>
             </div>
         </section>
 

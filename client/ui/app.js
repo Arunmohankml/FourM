@@ -174,6 +174,21 @@ async function connectToAddress(address, password) {
         return;
     }
 
+    // Auto-install FusionFix when joining a server if enabled in Mods.
+    try {
+        const modSt = await apiGet('/api/mods');
+        if (modSt && modSt.autoInstallFusionFix && !modSt.fusionFix.installed) {
+            titleEl.textContent = 'Installing FusionFix Mod';
+            subEl.textContent = 'Downloading latest GTAIV.EFLC.FusionFix from GitHub...';
+            fillEl.style.width = '75%';
+            statsEl.textContent = 'Installing into FourM launcher mods/FusionFix/...';
+            const ffRes = await apiPost('/api/mods/fusionfix/install', {});
+            if (!ffRes.ok) {
+                showToast('FusionFix auto-install skipped: ' + (ffRes.error || 'failed'));
+            }
+        }
+    } catch (_) {}
+
     titleEl.textContent = 'Entering Liberty City';
     subEl.textContent = `Resources ready (${syncRes.downloaded} downloaded, ${syncRes.cached} cached). Connecting...`;
     fillEl.style.width = '100%';
@@ -469,7 +484,83 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(refreshAll, 800);
     };
 
+    async function refreshMods() {
+        const badge = document.getElementById('ffStatusBadge');
+        const detail = document.getElementById('ffStatusDetail');
+        const chkAuto = document.getElementById('chkAutoFusionFix');
+        const btnToggle = document.getElementById('btnToggleFusionFix');
+        const btnUninstall = document.getElementById('btnUninstallFusionFix');
+        if (!badge || !detail) return;
+        try {
+            const m = await apiGet('/api/mods');
+            const ff = (m && m.fusionFix) || {};
+            if (chkAuto) chkAuto.checked = !!(m && m.autoInstallFusionFix);
+            if (!ff.installed) {
+                badge.textContent = 'Not Installed';
+                badge.style.background = '#334155';
+                detail.textContent = 'FusionFix is not installed yet. Click "Install / Update FusionFix" to download the latest release into FourM.';
+                if (btnToggle) btnToggle.disabled = true;
+                if (btnUninstall) btnUninstall.disabled = true;
+            } else if (ff.enabled) {
+                badge.textContent = 'Installed & Active';
+                badge.style.background = '#166534';
+                detail.textContent = `FusionFix ready (${ff.fileCount || 0} files staged in GTA IV, backed by FourM mods/FusionFix/).`;
+                if (btnToggle) { btnToggle.disabled = false; btnToggle.textContent = 'Disable FusionFix'; }
+                if (btnUninstall) btnUninstall.disabled = false;
+            } else {
+                badge.textContent = 'Installed (Disabled)';
+                badge.style.background = '#854d0e';
+                detail.textContent = 'FusionFix is cached in FourM mods/FusionFix/ but currently disabled in GTA IV.';
+                if (btnToggle) { btnToggle.disabled = false; btnToggle.textContent = 'Enable FusionFix'; }
+                if (btnUninstall) btnUninstall.disabled = false;
+            }
+        } catch (e) {
+            detail.textContent = 'Failed to query mods: ' + e.message;
+        }
+    }
+
+    const chkAutoFF = document.getElementById('chkAutoFusionFix');
+    if (chkAutoFF) {
+        chkAutoFF.onchange = async () => {
+            await apiPost('/api/mods/fusionfix/toggle', { autoInstall: chkAutoFF.checked });
+            showToast(chkAutoFF.checked ? 'FusionFix auto-install enabled' : 'FusionFix auto-install disabled');
+        };
+    }
+    const btnInstFF = document.getElementById('btnInstallFusionFix');
+    if (btnInstFF) {
+        btnInstFF.onclick = async () => {
+            btnInstFF.disabled = true;
+            btnInstFF.textContent = 'Downloading...';
+            const detail = document.getElementById('ffStatusDetail');
+            if (detail) detail.textContent = 'Downloading latest GTAIV.EFLC.FusionFix.zip from GitHub...';
+            const res = await apiPost('/api/mods/fusionfix/install', {});
+            btnInstFF.disabled = false;
+            btnInstFF.textContent = 'Install / Update FusionFix';
+            showToast(res.ok ? 'FusionFix installed! Restart game if already open.' : ('Install failed: ' + (res.error || 'error')));
+            await refreshMods();
+        };
+    }
+    const btnTogFF = document.getElementById('btnToggleFusionFix');
+    if (btnTogFF) {
+        btnTogFF.onclick = async () => {
+            const m = await apiGet('/api/mods');
+            const nextEnabled = !(m && m.fusionFix && m.fusionFix.enabled);
+            const res = await apiPost('/api/mods/fusionfix/toggle', { enabled: nextEnabled });
+            showToast(res.ok ? (nextEnabled ? 'FusionFix enabled' : 'FusionFix disabled') : ('Error: ' + (res.error || 'failed')));
+            await refreshMods();
+        };
+    }
+    const btnUninstFF = document.getElementById('btnUninstallFusionFix');
+    if (btnUninstFF) {
+        btnUninstFF.onclick = async () => {
+            const res = await apiPost('/api/mods/fusionfix/uninstall', {});
+            showToast(res.ok ? 'FusionFix completely uninstalled' : ('Uninstall failed: ' + (res.error || 'error')));
+            await refreshMods();
+        };
+    }
+
     refreshAll();
+    refreshMods();
     setInterval(() => {
         if (appStatus && appStatus.gtaPreloading && !appStatus.gtaPreloaded) {
             refreshStatus();

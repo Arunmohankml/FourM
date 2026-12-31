@@ -283,6 +283,8 @@ struct LauncherConfig {
     bool discordRpc = true;
     bool discordShowChar = true;
     bool crashUploadConsent = false;
+    bool autoInstallFusionFix = false;
+    bool fusionFixEnabled = true;
     std::string displayMode = "fullscreen"; // "fullscreen" or "windowed"
     std::vector<std::string> commandlineFlags = {"-norestrictions", "-nomemrestrict", "-availablevidmem 4096"};
     std::string commandlineCustom;
@@ -512,6 +514,8 @@ void LoadConfig(const std::string& path, LauncherConfig& cfg) {
         cfg.discordRpc = j.value("discordRpc", cfg.discordRpc);
         cfg.discordShowChar = j.value("discordShowChar", cfg.discordShowChar);
         cfg.crashUploadConsent = j.value("crashUploadConsent", cfg.crashUploadConsent);
+        cfg.autoInstallFusionFix = j.value("autoInstallFusionFix", cfg.autoInstallFusionFix);
+        cfg.fusionFixEnabled = j.value("fusionFixEnabled", cfg.fusionFixEnabled);
         cfg.displayMode = j.value("displayMode", cfg.displayMode);
         cfg.commandlineCustom = j.value("commandlineCustom", cfg.commandlineCustom);
         if (j.contains("commandlineFlags") && j["commandlineFlags"].is_array()) {
@@ -536,6 +540,8 @@ void SaveConfig(const std::string& path, const LauncherConfig& cfg) {
     j["discordRpc"] = cfg.discordRpc;
     j["discordShowChar"] = cfg.discordShowChar;
     j["crashUploadConsent"] = cfg.crashUploadConsent;
+    j["autoInstallFusionFix"] = cfg.autoInstallFusionFix;
+    j["fusionFixEnabled"] = cfg.fusionFixEnabled;
     j["displayMode"] = cfg.displayMode;
     j["commandlineFlags"] = cfg.commandlineFlags;
     j["commandlineCustom"] = cfg.commandlineCustom;
@@ -1310,6 +1316,131 @@ bool LaunchInjectorCaptureGta(const GtaInstallInfo& gta, const fs::path& exeDir,
         Sleep(50);
     }
     return true;
+}
+
+bool RunHiddenPowerShell(const std::wstring& script) {
+    std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + script + L"\"";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 180000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+nlohmann::json GetFusionFixStatus(const fs::path& exeDir, const std::string& gtaPath, bool enabledCfg) {
+    std::error_code ec;
+    fs::path modDir = exeDir / "mods" / "FusionFix";
+    fs::path manifestPath = modDir / "installed_files.json";
+    bool cached = fs::exists(modDir / "plugins" / "GTAIV.EFLC.FusionFix.asi", ec) ||
+                  fs::exists(modDir / "GTAIV.EFLC.FusionFix.asi", ec);
+    size_t fileCount = 0;
+    bool activeInGta = false;
+    if (fs::exists(manifestPath, ec)) {
+        try {
+            std::ifstream mf(manifestPath);
+            auto j = nlohmann::json::parse(mf);
+            if (j.is_array()) fileCount = j.size();
+        } catch (...) {}
+    }
+    if (!gtaPath.empty()) {
+        activeInGta = fs::exists(fs::path(gtaPath) / "plugins" / "GTAIV.EFLC.FusionFix.asi", ec);
+    }
+    return {
+        {"installed", cached},
+        {"enabled", cached && enabledCfg && activeInGta},
+        {"fileCount", fileCount}
+    };
+}
+
+bool UnstageFusionFixFromGta(const fs::path& exeDir, const std::string& gtaPath) {
+    std::error_code ec;
+    fs::path modDir = exeDir / "mods" / "FusionFix";
+    fs::path manifestPath = modDir / "installed_files.json";
+    if (!gtaPath.empty() && fs::exists(manifestPath, ec)) {
+        try {
+            std::ifstream mf(manifestPath);
+            auto arr = nlohmann::json::parse(mf);
+            if (arr.is_array()) {
+                for (const auto& item : arr) {
+                    if (!item.is_string()) continue;
+                    std::string rel = item.get<std::string>();
+                    if (rel.find("..") != std::string::npos) continue;
+                    fs::path dst = fs::path(gtaPath) / rel;
+                    fs::path bak = dst; bak += ".bak_ff";
+                    if (fs::exists(dst, ec)) fs::remove(dst, ec);
+                    if (fs::exists(bak, ec)) fs::rename(bak, dst, ec);
+                }
+            }
+        } catch (...) {}
+        fs::path upd = fs::path(gtaPath) / "update";
+        if (fs::is_directory(upd, ec) && fs::is_empty(upd, ec)) fs::remove(upd, ec);
+        fs::path plg = fs::path(gtaPath) / "plugins";
+        if (fs::is_directory(plg, ec) && fs::is_empty(plg, ec)) fs::remove(plg, ec);
+    }
+    if (fs::exists(manifestPath, ec)) fs::remove(manifestPath, ec);
+    return true;
+}
+
+bool StageFusionFixToGta(const fs::path& exeDir, const std::string& gtaPath, std::string& outErr) {
+    std::error_code ec;
+    if (gtaPath.empty() || !fs::is_directory(gtaPath, ec)) {
+        outErr = "GTA IV directory not configured";
+        return false;
+    }
+    fs::path modDir = exeDir / "mods" / "FusionFix";
+    if (!fs::exists(modDir, ec)) {
+        outErr = "FusionFix not downloaded";
+        return false;
+    }
+    UnstageFusionFixFromGta(exeDir, gtaPath);
+
+    nlohmann::json installedList = nlohmann::json::array();
+    for (const auto& entry : fs::recursive_directory_iterator(modDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        fs::path rel = fs::relative(entry.path(), modDir, ec);
+        if (ec) continue;
+        std::string relStr = rel.generic_string();
+        if (relStr == "installed_files.json" || relStr == "FusionFix.zip") continue;
+        fs::path dst = fs::path(gtaPath) / rel;
+        fs::create_directories(dst.parent_path(), ec);
+        if (fs::exists(dst, ec)) {
+            fs::path bak = dst; bak += ".bak_ff";
+            if (!fs::exists(bak, ec)) fs::copy_file(dst, bak, fs::copy_options::none, ec);
+        }
+        fs::copy_file(entry.path(), dst, fs::copy_options::overwrite_existing, ec);
+        if (!ec) installedList.push_back(relStr);
+    }
+    std::ofstream mf((modDir / "installed_files.json").string(), std::ios::binary | std::ios::trunc);
+    mf << installedList.dump(2);
+    return !installedList.empty();
+}
+
+bool InstallFusionFixFromGitHub(const fs::path& exeDir, const std::string& gtaPath, std::string& outErr) {
+    std::error_code ec;
+    fs::path modDir = exeDir / "mods" / "FusionFix";
+    fs::create_directories(modDir, ec);
+    fs::path zipPath = modDir / "FusionFix.zip";
+    std::wstring ps =
+        L"$ErrorActionPreference='Stop';"
+        L"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+        L"$url='https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix/releases/latest/download/GTAIV.EFLC.FusionFix.zip';"
+        L"$zip='" + zipPath.wstring() + L"';"
+        L"$dst='" + modDir.wstring() + L"';"
+        L"Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing;"
+        L"Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force;";
+    if (!RunHiddenPowerShell(ps)) {
+        outErr = "Failed to download or extract GTAIV.EFLC.FusionFix.zip from GitHub";
+        return false;
+    }
+    return StageFusionFixToGta(exeDir, gtaPath, outErr);
 }
 
 void StartPreloadThread() {
@@ -2201,6 +2332,68 @@ int main(int argc, char** argv) {
                 std::string picked = BrowseForGtaFolder();
                 nlohmann::json resp = {{"ok", !picked.empty()}, {"path", picked}};
                 SendHttpResponse(c, "200 OK", "application/json", resp.dump());
+            } else if (path == "/api/mods" && method == "GET") {
+                std::lock_guard<std::mutex> lk(rt.stateMutex);
+                auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
+                nlohmann::json resp = {
+                    {"autoInstallFusionFix", rt.cfg.autoInstallFusionFix},
+                    {"fusionFix", GetFusionFixStatus(exeDir, gta.path, rt.cfg.fusionFixEnabled)}
+                };
+                SendHttpResponse(c, "200 OK", "application/json", resp.dump());
+            } else if (path == "/api/mods/fusionfix/install" && method == "POST") {
+                std::string gtaDir;
+                {
+                    std::lock_guard<std::mutex> lk(rt.stateMutex);
+                    gtaDir = AutoDetectGtaIV(rt.cfg.gtaPath).path;
+                }
+                std::string err;
+                if (InstallFusionFixFromGitHub(exeDir, gtaDir, err)) {
+                    {
+                        std::lock_guard<std::mutex> lk(rt.stateMutex);
+                        rt.cfg.fusionFixEnabled = true;
+                        SaveConfig(rt.cfgPath, rt.cfg);
+                    }
+                    rt.AppendLog("[Mods] Installed & staged GTAIV.EFLC.FusionFix into " + gtaDir);
+                    SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
+                } else {
+                    SendHttpResponse(c, "200 OK", "application/json", nlohmann::json({{"ok", false}, {"error", err}}).dump());
+                }
+            } else if (path == "/api/mods/fusionfix/toggle" && method == "POST") {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::string gtaDir;
+                    bool ok = true;
+                    std::string err;
+                    {
+                        std::lock_guard<std::mutex> lk(rt.stateMutex);
+                        gtaDir = AutoDetectGtaIV(rt.cfg.gtaPath).path;
+                        if (j.contains("autoInstall")) rt.cfg.autoInstallFusionFix = j["autoInstall"].get<bool>();
+                        if (j.contains("enabled")) {
+                            bool en = j["enabled"].get<bool>();
+                            rt.cfg.fusionFixEnabled = en;
+                            if (en) ok = StageFusionFixToGta(exeDir, gtaDir, err);
+                            else ok = UnstageFusionFixFromGta(exeDir, gtaDir);
+                        }
+                        SaveConfig(rt.cfgPath, rt.cfg);
+                    }
+                    SendHttpResponse(c, "200 OK", "application/json",
+                        ok ? std::string("{\"ok\":true}") : nlohmann::json({{"ok", false}, {"error", err}}).dump());
+                } catch (...) {
+                    SendHttpResponse(c, "400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+                }
+            } else if (path == "/api/mods/fusionfix/uninstall" && method == "POST") {
+                std::string gtaDir;
+                {
+                    std::lock_guard<std::mutex> lk(rt.stateMutex);
+                    gtaDir = AutoDetectGtaIV(rt.cfg.gtaPath).path;
+                    rt.cfg.fusionFixEnabled = false;
+                    SaveConfig(rt.cfgPath, rt.cfg);
+                }
+                UnstageFusionFixFromGta(exeDir, gtaDir);
+                std::error_code ec;
+                fs::remove_all(exeDir / "mods" / "FusionFix", ec);
+                rt.AppendLog("[Mods] Uninstalled GTAIV.EFLC.FusionFix cleanly");
+                SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");
             } else if (path == "/api/crash-reports" && method == "GET") {
                 GtaInstallInfo gta;
                 {
