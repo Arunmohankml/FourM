@@ -1068,7 +1068,40 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         if (f.is_open()) f.write(data.data(), static_cast<std::streamsize>(data.size()));
     };
 
-    // Merge vehicles.ide from stock GTA IV read-only into client cache (deduplicated by model name).
+    // Merge handling.dat first so we know every valid handling ID before emitting vehicles.ide rows.
+    int mergedHandling = 0;
+    std::set<std::string> validHandlingIds;
+    {
+        std::string base = readAllText(stockHandling);
+        std::set<std::string> existing;
+        std::istringstream iss(base);
+        std::string line;
+        while (std::getline(iss, line)) {
+            std::string t = TrimStr(line);
+            if (!t.empty() && t[0] != ';' && t[0] != '!') {
+                std::string k = ExtractFirstToken(t);
+                for (char& c : k) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                existing.insert(k);
+                validHandlingIds.insert(k);
+            }
+        }
+        std::string toAdd;
+        for (const auto& [k, v] : handlingEntries) {
+            if (existing.insert(k).second) {
+                toAdd += v + "\r\n";
+                validHandlingIds.insert(k);
+                ++mergedHandling;
+            }
+        }
+        if (!toAdd.empty()) {
+            size_t endPos = base.find("; >");
+            if (endPos != std::string::npos) base.insert(endPos, toAdd);
+            else base += "\r\n" + toAdd;
+        }
+        writeText(handlingPath, base);
+    }
+
+    // Merge vehicles.ide from stock GTA IV read-only into client cache (deduplicated & validated).
     int mergedIde = 0;
     {
         std::string base = readAllText(stockIde);
@@ -1081,6 +1114,23 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         }
         std::string toAdd;
         for (const auto& [k, v] : ideEntries) {
+            // Skip phantom CitizenIV lines with no .wft asset or missing handling ID (prevents NULL CHandlingData crashes).
+            if (streamAssets.find(k + ".wft") == streamAssets.end()) continue;
+            // Token 4 (0-indexed 3) is handlingName.
+            std::vector<std::string> cols;
+            std::istringstream vss(v);
+            std::string tok;
+            while (vss >> tok) {
+                while (!tok.empty() && tok.back() == ',') tok.pop_back();
+                while (!tok.empty() && tok.front() == ',') tok.erase(tok.begin());
+                if (!tok.empty()) cols.push_back(tok);
+                if (cols.size() >= 5) break;
+            }
+            if (cols.size() < 4) continue;
+            std::string hUp = cols[3];
+            for (char& c : hUp) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (validHandlingIds.find(hUp) == validHandlingIds.end()) continue;
+
             if (existing.insert(k).second) { toAdd += v + "\r\n"; ++mergedIde; }
         }
         if (!toAdd.empty()) {
@@ -1093,33 +1143,6 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
             }
         }
         writeText(vehiclesIdePath, base);
-    }
-
-    // Merge handling.dat from stock GTA IV read-only into client cache (deduplicated by uppercase handling ID).
-    int mergedHandling = 0;
-    {
-        std::string base = readAllText(stockHandling);
-        std::set<std::string> existing;
-        std::istringstream iss(base);
-        std::string line;
-        while (std::getline(iss, line)) {
-            std::string t = TrimStr(line);
-            if (!t.empty() && t[0] != ';') {
-                std::string k = ExtractFirstToken(t);
-                for (char& c : k) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                existing.insert(k);
-            }
-        }
-        std::string toAdd;
-        for (const auto& [k, v] : handlingEntries) {
-            if (existing.insert(k).second) { toAdd += v + "\r\n"; ++mergedHandling; }
-        }
-        if (!toAdd.empty()) {
-            size_t endPos = base.find("; >");
-            if (endPos != std::string::npos) base.insert(endPos, toAdd);
-            else base += "\r\n" + toAdd;
-        }
-        writeText(handlingPath, base);
     }
 
     // Merge carcols.dat from stock GTA IV read-only into client cache (deduplicated by lowercase model name).

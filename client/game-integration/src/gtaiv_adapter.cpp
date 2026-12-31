@@ -100,9 +100,7 @@ void AdapterLog(const std::string& msg) {
         static std::ofstream s_earlyLog("fourm_client.log", std::ios::app);
         if (s_earlyLog.is_open()) {
             s_earlyLog << prefix << msg << "\n";
-            if (urgent || msg.find("[Client]") != std::string::npos || msg.find("ERROR") != std::string::npos) {
-                s_earlyLog.flush();
-            }
+            s_earlyLog.flush();
         }
         return;
     }
@@ -1804,6 +1802,37 @@ VirtRedirectRule g_virtRules[8]{};
 std::atomic<int> g_virtRuleCount{0};
 bool g_virtPathHooksInstalled = false;
 
+// Lock-free ring capture of early .ide/.dat/.txt/.img file opens inside GTAIV.exe so we can diagnose
+// exact Win32 path formats asynchronously on the game tick without heap/mutex inside CreateFile*.
+constexpr int MAX_SEEN_DATA_PATHS = 24;
+char g_seenDataPaths[MAX_SEEN_DATA_PATHS][MAX_PATH]{};
+std::atomic<int> g_seenDataCount{0};
+std::atomic<int> g_seenDataFlushed{0};
+
+inline bool EndsWithDataExtA(const char* s, size_t len) {
+    if (!s || len < 5) return false;
+    auto lc = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    char c0 = lc(s[len - 4]), c1 = lc(s[len - 3]), c2 = lc(s[len - 2]), c3 = lc(s[len - 1]);
+    return (c0 == '.' && ((c1 == 'i' && c2 == 'd' && c3 == 'e') ||
+                          (c1 == 'd' && c2 == 'a' && c3 == 't') ||
+                          (c1 == 't' && c2 == 'x' && c3 == 't') ||
+                          (c1 == 'i' && c2 == 'm' && c3 == 'g')));
+}
+
+inline void RecordSeenDataPathA(const char* p) {
+    if (!p || !*p) return;
+    size_t len = 0;
+    while (p[len] && len < MAX_PATH - 1) ++len;
+    if (!EndsWithDataExtA(p, len)) return;
+    int slot = g_seenDataCount.load(std::memory_order_relaxed);
+    if (slot >= MAX_SEEN_DATA_PATHS) return;
+    int idx = g_seenDataCount.fetch_add(1, std::memory_order_relaxed);
+    if (idx < MAX_SEEN_DATA_PATHS) {
+        std::memcpy(g_seenDataPaths[idx], p, len);
+        g_seenDataPaths[idx][len] = '\0';
+    }
+}
+
 using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using GetFileAttributesAFn = DWORD(WINAPI*)(LPCSTR);
@@ -1885,6 +1914,7 @@ inline int MatchVirtRuleW(LPCWSTR lpFileName) {
 HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+    RecordSeenDataPathA(lpFileName);
     int idx = MatchVirtRuleA(lpFileName);
     const char* usePath = lpFileName;
     if (idx >= 0) {
@@ -1933,6 +1963,16 @@ BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS
 }
 
 void FlushVirtualRedirectLogs() {
+    int seenN = std::min(g_seenDataCount.load(std::memory_order_acquire), MAX_SEEN_DATA_PATHS);
+    int flushed = g_seenDataFlushed.load(std::memory_order_relaxed);
+    while (flushed < seenN) {
+        if (g_seenDataPaths[flushed][0]) {
+            AdapterLog(std::string("[Stream] Observed open: ") + g_seenDataPaths[flushed]);
+        }
+        ++flushed;
+    }
+    g_seenDataFlushed.store(flushed, std::memory_order_relaxed);
+
     int count = g_virtRuleCount.load(std::memory_order_acquire);
     for (int i = 0; i < count; ++i) {
         uint32_t h = g_virtRules[i].hits.load(std::memory_order_relaxed);
@@ -1991,36 +2031,32 @@ void InstallVirtualCacheRedirects(const std::string& cacheDir) {
         return;
     }
 
-    MH_Initialize();
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    if (!k32) return;
-    if (auto* pCF = reinterpret_cast<void*>(GetProcAddress(k32, "CreateFileA"))) {
-        MH_CreateHook(pCF, reinterpret_cast<void*>(&Hook_CreateFileA), reinterpret_cast<void**>(&g_origCreateFileA));
-        MH_EnableHook(pCF);
-    }
-    if (auto* pCFW = reinterpret_cast<void*>(GetProcAddress(k32, "CreateFileW"))) {
-        MH_CreateHook(pCFW, reinterpret_cast<void*>(&Hook_CreateFileW), reinterpret_cast<void**>(&g_origCreateFileW));
-        MH_EnableHook(pCFW);
-    }
-    if (auto* pGA = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesA"))) {
-        MH_CreateHook(pGA, reinterpret_cast<void*>(&Hook_GetFileAttributesA), reinterpret_cast<void**>(&g_origGetFileAttributesA));
-        MH_EnableHook(pGA);
-    }
-    if (auto* pGAW = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesW"))) {
-        MH_CreateHook(pGAW, reinterpret_cast<void*>(&Hook_GetFileAttributesW), reinterpret_cast<void**>(&g_origGetFileAttributesW));
-        MH_EnableHook(pGAW);
-    }
-    if (auto* pGAX = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesExA"))) {
-        MH_CreateHook(pGAX, reinterpret_cast<void*>(&Hook_GetFileAttributesExA), reinterpret_cast<void**>(&g_origGetFileAttributesExA));
-        MH_EnableHook(pGAX);
-    }
-    if (auto* pGAXW = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesExW"))) {
-        MH_CreateHook(pGAXW, reinterpret_cast<void*>(&Hook_GetFileAttributesExW), reinterpret_cast<void**>(&g_origGetFileAttributesExW));
-        MH_EnableHook(pGAXW);
-    }
-    g_virtPathHooksInstalled = true;
-    AdapterLog("[Stream] Virtual cache redirects active (lock-free) for " + std::to_string(added) +
-               " addon files from " + mergedDir.string() + " (GTA IV game folder untouched)");
+    // Directly patch GTAIV.exe 1.0.7.0 PE Import Address Table slots (verified against 1.0.7.0 IAT)
+    // so zero MinHook stub/loader-lock edge cases can block CreateFileA/W or GetFileAttributesA/W.
+    HMODULE hMain = GetModuleHandleW(nullptr);
+    uintptr_t gtaBase = reinterpret_cast<uintptr_t>(hMain);
+    auto patchIatSlot = [&](uintptr_t rva, void* hookFn, void** outOrig) -> bool {
+        if (!MatchesInstalled1070(hMain)) return false;
+        auto* slot = reinterpret_cast<uintptr_t*>(gtaBase + rva);
+        uintptr_t cur = *slot;
+        if (!cur || cur == reinterpret_cast<uintptr_t>(hookFn)) return false;
+        DWORD prot = 0;
+        if (!VirtualProtect(slot, sizeof(uintptr_t), PAGE_READWRITE, &prot)) return false;
+        *outOrig = reinterpret_cast<void*>(cur);
+        *slot = reinterpret_cast<uintptr_t>(hookFn);
+        VirtualProtect(slot, sizeof(uintptr_t), prot, &prot);
+        return true;
+    };
+
+    int iatPatched = 0;
+    if (patchIatSlot(0x94D1CC, reinterpret_cast<void*>(&Hook_CreateFileA), reinterpret_cast<void**>(&g_origCreateFileA))) ++iatPatched;
+    if (patchIatSlot(0x94D2D4, reinterpret_cast<void*>(&Hook_CreateFileW), reinterpret_cast<void**>(&g_origCreateFileW))) ++iatPatched;
+    if (patchIatSlot(0x94D210, reinterpret_cast<void*>(&Hook_GetFileAttributesA), reinterpret_cast<void**>(&g_origGetFileAttributesA))) ++iatPatched;
+    if (patchIatSlot(0x94D2C4, reinterpret_cast<void*>(&Hook_GetFileAttributesW), reinterpret_cast<void**>(&g_origGetFileAttributesW))) ++iatPatched;
+
+    g_virtPathHooksInstalled = (iatPatched > 0);
+    AdapterLog("[Stream] Virtual cache redirects active (IAT=" + std::to_string(iatPatched) + "/4, lock-free) for " +
+               std::to_string(added) + " addon files from " + mergedDir.string() + " (GTA IV game folder untouched)");
 }
 
 void TryRegisterEarlyCacheFromConnectJson() {
