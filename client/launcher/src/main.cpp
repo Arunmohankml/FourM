@@ -740,8 +740,11 @@ struct LauncherRuntime {
     std::atomic<bool> gtaEmbedded{false};
     std::atomic<bool> wantEmbed{false};
     std::atomic<bool> splashDone{false};
+    std::atomic<bool> restartingGta{false};
     std::atomic<DWORD> gtaPid{0};
     std::string connectTitle;
+    std::string bootedCacheDir;
+    std::string bootedAddonSig;
     HANDLE hGtaProcess = nullptr;
     HWND launcherHwnd = nullptr;
     HWND gtaHwnd = nullptr;
@@ -987,6 +990,18 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
                 if (low == "cars") { inCars = true; continue; }
                 if (low == "end") { inCars = false; continue; }
                 if (!inCars && t.find(',') == std::string::npos) continue;
+                // Sanitize accidental double commas like "gang2d, gang2d, , car, ..." which break GTA IV's IDE parser.
+                std::string cleaned;
+                cleaned.reserve(t.size());
+                for (size_t i = 0; i < t.size(); ++i) {
+                    if (t[i] == ',') {
+                        while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '\t')) cleaned.pop_back();
+                        if (!cleaned.empty() && cleaned.back() == ',') continue;
+                    }
+                    cleaned.push_back(t[i]);
+                }
+                t = TrimStr(cleaned);
+                if (t.empty() || t.find(',') == std::string::npos) continue;
                 std::string key = ToLowerStr(ExtractFirstToken(t, ','));
                 if (!key.empty()) ideEntries.emplace_back(key, t);
             }
@@ -1441,6 +1456,22 @@ bool InstallFusionFixFromGitHub(const fs::path& exeDir, const std::string& gtaPa
         return false;
     }
     return StageFusionFixToGta(exeDir, gtaPath, outErr);
+}
+
+std::string ReadBootStreamKey(const fs::path& cacheDir) {
+    if (cacheDir.empty()) return {};
+    std::error_code ec;
+    fs::path merged = cacheDir / "_fourm_merged";
+    fs::path sigFile = merged / "fourm_addons.sig";
+    fs::path ideFile = merged / "vehicles.ide";
+    std::string key;
+    if (fs::exists(sigFile, ec)) {
+        std::ifstream sf(sigFile, std::ios::binary);
+        key.assign((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+    }
+    uint64_t ideSz = fs::exists(ideFile, ec) ? fs::file_size(ideFile, ec) : 0;
+    key += "|ide=" + std::to_string(ideSz);
+    return key;
 }
 
 void StartPreloadThread() {
@@ -2135,6 +2166,8 @@ int main(int argc, char** argv) {
             std::string errMsg;
             if (LaunchInjectorCaptureGta(gta, exeDir, false, pid, needsElev, errMsg)) {
                 launchedGame = true;
+                rt.bootedCacheDir = defaultCacheDir;
+                rt.bootedAddonSig = ReadBootStreamKey(defaultCacheDir);
                 if (pid != 0) {
                     rt.gtaPid.store(pid);
                     rt.hGtaProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
@@ -2156,7 +2189,15 @@ int main(int argc, char** argv) {
     std::thread watchThread([&]() {
         uint64_t nextGeoSyncMs = 0;
         while (rt.running.load()) {
-            if (rt.hGtaProcess && WaitForSingleObject(rt.hGtaProcess, 350) == WAIT_OBJECT_0) {
+            bool exitedUnexpectedly = false;
+            {
+                std::unique_lock<std::mutex> lk(rt.launchMutex, std::try_to_lock);
+                if (lk.owns_lock() && rt.hGtaProcess && !rt.restartingGta.load() &&
+                    WaitForSingleObject(rt.hGtaProcess, 0) == WAIT_OBJECT_0) {
+                    exitedUnexpectedly = true;
+                }
+            }
+            if (exitedUnexpectedly) {
                 rt.running.store(false);
                 closesocket(listenSock);
                 break;
@@ -2481,6 +2522,26 @@ int main(int argc, char** argv) {
                         for (char& ch : safeFolder) if (ch == ':' || ch == '/' || ch == '\\') ch = '_';
                         fs::path cacheRoot = exeDir / "cache" / safeFolder;
 
+                        std::error_code ec;
+                        BuildAddonStreamingFromCache(gta.path, cacheRoot, rt);
+                        std::string currentAddonSig = ReadBootStreamKey(cacheRoot);
+                        bool hasAddonStreaming = fs::exists(cacheRoot / "_fourm_merged" / "vehicles.ide", ec);
+                        bool needsStreamRestart = rt.IsTrackedGtaAlive() && hasAddonStreaming &&
+                            (rt.bootedCacheDir != cacheRoot.string() || rt.bootedAddonSig != currentAddonSig);
+
+                        if (needsStreamRestart) {
+                            rt.AppendLog("New/updated custom vehicles detected -> restarting GTA IV to mount addon cache cleanly...");
+                            rt.restartingGta.store(true);
+                            if (rt.hGtaProcess) {
+                                TerminateProcess(rt.hGtaProcess, 0);
+                                WaitForSingleObject(rt.hGtaProcess, 3000);
+                                CloseHandle(rt.hGtaProcess);
+                                rt.hGtaProcess = nullptr;
+                            }
+                            rt.gtaPid.store(0);
+                            rt.gtaPreloaded.store(false);
+                        }
+
                         // Write fourm_connect.json beside GTAIV.exe
                         nlohmann::json connCfg = {
                             {"host", host},
@@ -2506,19 +2567,22 @@ int main(int argc, char** argv) {
                                 WriteGtaCommandlineFile(gta.path, rt.cfg.lastGtaWidth, rt.cfg.lastGtaHeight,
                                                         rt.cfg.displayMode, rt.cfg.commandlineFlags, rt.cfg.commandlineCustom);
                             }
-                            BuildAddonStreamingFromCache(gta.path, cacheRoot, rt);
                             DWORD pid = 0;
                             bool needsElev = false;
                             std::string errMsg;
                             if (!LaunchInjectorCaptureGta(gta, exeDir, false, pid, needsElev, errMsg)) {
+                                rt.restartingGta.store(false);
                                 rt.AppendLog(errMsg);
                                 SendHttpResponse(c, "200 OK", "application/json",
                                     nlohmann::json({{"ok", false}, {"error", errMsg}}).dump());
                             } else {
+                                rt.bootedCacheDir = cacheRoot.string();
+                                rt.bootedAddonSig = currentAddonSig;
                                 if (pid != 0) {
                                     rt.gtaPid.store(pid);
                                     rt.hGtaProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
                                 }
+                                rt.restartingGta.store(false);
                                 if (rt.hConnectEvent) SetEvent(rt.hConnectEvent);
                                 rt.AppendLog((needsElev ? "Requested elevation to launch GTA IV -> " : "Launched GTA IV -> ") + addr);
                                 SendHttpResponse(c, "200 OK", "application/json", "{\"ok\":true}");

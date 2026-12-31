@@ -1,20 +1,129 @@
 #include "fourm_client/gtaiv_adapter.hpp"
 #include "fourm_client/client_network.hpp"
 #include "nlohmann/json.hpp"
+#include "MinHook.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
 #include <atomic>
 #include <chrono>
+#include <cwctype>
 #include <fstream>
 #include <memory>
+#include <string>
 #include <thread>
 
 namespace {
 std::atomic<bool> g_running{false};
+std::atomic<bool> g_launchHelperMode{false};
 std::thread g_worker;
 HMODULE g_selfModule = nullptr;
+
+bool ContainsCaseInsensitiveW(const wchar_t* hay, const wchar_t* needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = std::wcslen(needle);
+    for (const wchar_t* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               std::towlower(static_cast<wint_t>(p[i])) == std::towlower(static_cast<wint_t>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool ContainsCaseInsensitiveA(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = std::strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) == std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+void InjectSelfIntoChild(HANDLE hProcess) {
+    if (!hProcess || !g_selfModule) return;
+    wchar_t dllPath[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(g_selfModule, dllPath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+    size_t bytes = (len + 1) * sizeof(wchar_t);
+    LPVOID remoteMem = VirtualAllocEx(hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remoteMem) return;
+    if (WriteProcessMemory(hProcess, remoteMem, dllPath, bytes, nullptr)) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        auto loadLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(k32, "LoadLibraryW"));
+        if (loadLib) {
+            HANDLE hThread = CreateRemoteThread(hProcess, nullptr, 0, loadLib, remoteMem, 0, nullptr);
+            if (hThread) {
+                WaitForSingleObject(hThread, 10000);
+                CloseHandle(hThread);
+            }
+        }
+    }
+    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+}
+
+using CreateProcessWFn = BOOL(WINAPI*)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+                                       BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using CreateProcessAFn = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+                                       BOOL, DWORD, LPVOID, LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
+CreateProcessWFn g_origLaunchCreateProcessW = nullptr;
+CreateProcessAFn g_origLaunchCreateProcessA = nullptr;
+
+BOOL WINAPI Hook_LaunchCreateProcessW(LPCWSTR lpApp, LPWSTR lpCmd, LPSECURITY_ATTRIBUTES lpPA,
+                                      LPSECURITY_ATTRIBUTES lpTA, BOOL bInherit, DWORD dwFlags,
+                                      LPVOID lpEnv, LPCWSTR lpDir, LPSTARTUPINFOW lpSI, LPPROCESS_INFORMATION lpPI) {
+    bool isGta = ContainsCaseInsensitiveW(lpApp, L"GTAIV.exe") || ContainsCaseInsensitiveW(lpCmd, L"GTAIV.exe");
+    bool callerSuspended = (dwFlags & CREATE_SUSPENDED) != 0;
+    if (isGta) dwFlags |= CREATE_SUSPENDED;
+    BOOL ok = g_origLaunchCreateProcessW(lpApp, lpCmd, lpPA, lpTA, bInherit, dwFlags, lpEnv, lpDir, lpSI, lpPI);
+    if (ok && isGta && lpPI && lpPI->hProcess) {
+        InjectSelfIntoChild(lpPI->hProcess);
+        if (!callerSuspended && lpPI->hThread) {
+            ResumeThread(lpPI->hThread);
+        }
+    }
+    return ok;
+}
+
+BOOL WINAPI Hook_LaunchCreateProcessA(LPCSTR lpApp, LPSTR lpCmd, LPSECURITY_ATTRIBUTES lpPA,
+                                      LPSECURITY_ATTRIBUTES lpTA, BOOL bInherit, DWORD dwFlags,
+                                      LPVOID lpEnv, LPCSTR lpDir, LPSTARTUPINFOA lpSI, LPPROCESS_INFORMATION lpPI) {
+    bool isGta = ContainsCaseInsensitiveA(lpApp, "GTAIV.exe") || ContainsCaseInsensitiveA(lpCmd, "GTAIV.exe");
+    bool callerSuspended = (dwFlags & CREATE_SUSPENDED) != 0;
+    if (isGta) dwFlags |= CREATE_SUSPENDED;
+    BOOL ok = g_origLaunchCreateProcessA(lpApp, lpCmd, lpPA, lpTA, bInherit, dwFlags, lpEnv, lpDir, lpSI, lpPI);
+    if (ok && isGta && lpPI && lpPI->hProcess) {
+        InjectSelfIntoChild(lpPI->hProcess);
+        if (!callerSuspended && lpPI->hThread) {
+            ResumeThread(lpPI->hThread);
+        }
+    }
+    return ok;
+}
+
+void InstallLaunchHelperHooks() {
+    MH_Initialize();
+    if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+        if (auto* pW = reinterpret_cast<void*>(GetProcAddress(k32, "CreateProcessW"))) {
+            MH_CreateHook(pW, reinterpret_cast<void*>(&Hook_LaunchCreateProcessW),
+                          reinterpret_cast<void**>(&g_origLaunchCreateProcessW));
+            MH_EnableHook(pW);
+        }
+        if (auto* pA = reinterpret_cast<void*>(GetProcAddress(k32, "CreateProcessA"))) {
+            MH_CreateHook(pA, reinterpret_cast<void*>(&Hook_LaunchCreateProcessA),
+                          reinterpret_cast<void**>(&g_origLaunchCreateProcessA));
+            MH_EnableHook(pA);
+        }
+    }
+}
 
 void ClientLog(const std::string& msg) {
     fourm::client::GTAIVAdapter::Log(msg);
@@ -112,6 +221,19 @@ static void WriteCrashMinidumpOnce(const char* tag, PEXCEPTION_POINTERS ep) {
 }
 
 LONG CALLBACK FourMCrashVeh(PEXCEPTION_POINTERS ep) {
+    if (!g_running.load(std::memory_order_relaxed)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    static thread_local bool t_inVeh = false;
+    if (t_inVeh) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    struct VehGuard {
+        bool& f;
+        explicit VehGuard(bool& b) : f(b) { f = true; }
+        ~VehGuard() { f = false; }
+    } vg(t_inVeh);
+
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION &&
         code != EXCEPTION_ILLEGAL_INSTRUCTION &&
@@ -275,6 +397,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_selfModule = hModule;
         DisableThreadLibraryCalls(hModule);
+
+        wchar_t hostExe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, hostExe, MAX_PATH);
+        if (ContainsCaseInsensitiveW(hostExe, L"LaunchGTAIV.exe")) {
+            g_launchHelperMode.store(true);
+            InstallLaunchHelperHooks();
+            return TRUE;
+        }
+
         {
             std::ofstream f("fourm_client.log", std::ios::trunc);
         }
@@ -285,6 +416,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         g_running.store(true);
         g_worker = std::thread([]() { ClientMainThread(nullptr); });
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_launchHelperMode.load()) {
+            MH_DisableHook(MH_ALL_HOOKS);
+            return TRUE;
+        }
         g_running.store(false);
         if (g_worker.joinable()) g_worker.join();
     }

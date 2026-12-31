@@ -1469,6 +1469,7 @@ struct StreamedOpenHandle {
 std::mutex g_streamOverrideMutex;
 std::unordered_map<std::string, StreamedAssetEntry> g_streamOverrides;
 std::unordered_set<std::string> g_streamLoggedAssets;
+std::atomic<bool> g_hasStreamOverrides{false};
 
 std::mutex g_streamHandleMutex;
 std::unordered_map<uint32_t, HANDLE> g_streamBulkHandles;
@@ -1517,6 +1518,7 @@ std::string ExtractLowerBasename(const char* path) {
 }
 
 bool LookupStreamedAsset(const char* filename, StreamedAssetEntry& out, bool logServe = false) {
+    if (!g_hasStreamOverrides.load(std::memory_order_relaxed)) return false;
     std::string base = ExtractLowerBasename(filename);
     if (base.empty()) return false;
     std::lock_guard<std::mutex> lk(g_streamOverrideMutex);
@@ -1782,13 +1784,24 @@ void RegisterStreamedAssetFile(const std::filesystem::path& filePath) {
 
     std::lock_guard<std::mutex> lk(g_streamOverrideMutex);
     g_streamOverrides[base] = std::move(entry);
+    g_hasStreamOverrides.store(true, std::memory_order_release);
 }
 
-// Virtual file redirection: keeps GTA IV's game folder 100% untouched on disk by redirecting
+// Lock-free, heap-free virtual file redirection: keeps GTA IV's game folder 100% untouched on disk by redirecting
 // common/data/{vehicles.ide,handling.dat,carcols.dat,images.txt} and pc/models/cdimages/fourm_addons.img
 // straight to <cacheDir>/_fourm_merged/* inside FourM's client cache.
-std::mutex g_virtPathMutex;
-std::unordered_map<std::string, std::string> g_virtPathOverrides;
+// Never uses std::mutex, std::string/wstring, or AdapterLog inside CreateFile*/GetFileAttributes* hooks so
+// early loader / CRT worker threads cannot trigger 0xc0000409 / loader-lock aborts.
+struct VirtRedirectRule {
+    char suffix[64];
+    size_t suffixLen;
+    char targetA[MAX_PATH];
+    wchar_t targetW[MAX_PATH];
+    std::atomic<uint32_t> hits;
+    std::atomic<bool> logged;
+};
+VirtRedirectRule g_virtRules[8]{};
+std::atomic<int> g_virtRuleCount{0};
 bool g_virtPathHooksInstalled = false;
 
 using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
@@ -1805,70 +1818,78 @@ GetFileAttributesWFn g_origGetFileAttributesW = nullptr;
 GetFileAttributesExAFn g_origGetFileAttributesExA = nullptr;
 GetFileAttributesExWFn g_origGetFileAttributesExW = nullptr;
 
-std::string NormalizeVirtSuffix(const char* path) {
-    if (!path || !*path) return {};
-    std::string s = path;
-    for (char& c : s) {
-        if (c == '/') c = '\\';
-        else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
+inline char FoldVirtCharA(char c) {
+    if (c == '/') return '\\';
+    if (c >= 'A' && c <= 'Z') return static_cast<char>(c - 'A' + 'a');
+    return c;
 }
 
-std::string WideToUtf8Simple(const wchar_t* ws) {
-    if (!ws || !*ws) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string out(n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
-    return out;
+inline char FoldVirtCharW(wchar_t wc) {
+    if (wc <= 0 || wc > 0x7F) return '\0';
+    return FoldVirtCharA(static_cast<char>(wc));
 }
 
-std::wstring Utf8ToWideSimple(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
+inline bool IsVirtBoundaryA(char c) {
+    return c == '\\' || c == '/' || c == ':';
 }
 
-const char* ResolveVirtualRedirect(const char* lpFileName, std::string& outBuf) {
-    if (!lpFileName || !*lpFileName) return lpFileName;
-    std::string norm = NormalizeVirtSuffix(lpFileName);
-    std::lock_guard<std::mutex> lk(g_virtPathMutex);
-    for (const auto& [suffix, target] : g_virtPathOverrides) {
-        if (norm.size() >= suffix.size() &&
-            norm.compare(norm.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            outBuf = target;
-            return outBuf.c_str();
+inline int MatchVirtRuleA(const char* lpFileName) {
+    int count = g_virtRuleCount.load(std::memory_order_acquire);
+    if (!lpFileName || !*lpFileName || count <= 0) return -1;
+    size_t len = 0;
+    while (lpFileName[len] && len < 1024) ++len;
+    if (len == 0 || len >= 1024) return -1;
+    for (int r = 0; r < count; ++r) {
+        size_t slen = g_virtRules[r].suffixLen;
+        if (slen == 0 || len < slen) continue;
+        if (len > slen && !IsVirtBoundaryA(lpFileName[len - slen - 1])) continue;
+        size_t start = len - slen;
+        bool eq = true;
+        for (size_t i = 0; i < slen; ++i) {
+            if (FoldVirtCharA(lpFileName[start + i]) != g_virtRules[r].suffix[i]) {
+                eq = false;
+                break;
+            }
         }
+        if (eq) return r;
     }
-    return lpFileName;
+    return -1;
 }
 
-LPCWSTR ResolveVirtualRedirectW(LPCWSTR lpFileName, std::wstring& outBuf) {
-    if (!lpFileName || !*lpFileName) return lpFileName;
-    std::string utf8 = WideToUtf8Simple(lpFileName);
-    std::string redir;
-    ResolveVirtualRedirect(utf8.c_str(), redir);
-    if (!redir.empty()) {
-        outBuf = Utf8ToWideSimple(redir);
-        if (!outBuf.empty()) return outBuf.c_str();
+inline int MatchVirtRuleW(LPCWSTR lpFileName) {
+    int count = g_virtRuleCount.load(std::memory_order_acquire);
+    if (!lpFileName || !*lpFileName || count <= 0) return -1;
+    size_t len = 0;
+    while (lpFileName[len] && len < 1024) ++len;
+    if (len == 0 || len >= 1024) return -1;
+    for (int r = 0; r < count; ++r) {
+        size_t slen = g_virtRules[r].suffixLen;
+        if (slen == 0 || len < slen) continue;
+        if (len > slen) {
+            wchar_t prev = lpFileName[len - slen - 1];
+            if (prev != L'\\' && prev != L'/' && prev != L':') continue;
+        }
+        size_t start = len - slen;
+        bool eq = true;
+        for (size_t i = 0; i < slen; ++i) {
+            if (FoldVirtCharW(lpFileName[start + i]) != g_virtRules[r].suffix[i]) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return r;
     }
-    return lpFileName;
+    return -1;
 }
 
 HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    std::string redirected;
-    const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
-    if (!redirected.empty()) {
-        static std::atomic<int> s_redirLogs{0};
-        if (s_redirLogs.fetch_add(1) < 12) {
-            AdapterLog(std::string("[Stream] CreateFileA redirect: ") + lpFileName + " -> " + redirected);
-        }
+    int idx = MatchVirtRuleA(lpFileName);
+    const char* usePath = lpFileName;
+    if (idx >= 0) {
+        g_virtRules[idx].hits.fetch_add(1, std::memory_order_relaxed);
+        usePath = g_virtRules[idx].targetA;
     }
     return g_origCreateFileA(usePath, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                              dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
@@ -1877,40 +1898,49 @@ HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD d
 HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    std::wstring redirected;
-    LPCWSTR usePath = ResolveVirtualRedirectW(lpFileName, redirected);
-    if (!redirected.empty()) {
-        static std::atomic<int> s_redirLogsW{0};
-        if (s_redirLogsW.fetch_add(1) < 12) {
-            AdapterLog("[Stream] CreateFileW redirect: " + WideToUtf8Simple(lpFileName) + " -> " + WideToUtf8Simple(usePath));
-        }
+    int idx = MatchVirtRuleW(lpFileName);
+    LPCWSTR usePath = lpFileName;
+    if (idx >= 0) {
+        g_virtRules[idx].hits.fetch_add(1, std::memory_order_relaxed);
+        usePath = g_virtRules[idx].targetW;
     }
     return g_origCreateFileW(usePath, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                              dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
 
 DWORD WINAPI Hook_GetFileAttributesA(LPCSTR lpFileName) {
-    std::string redirected;
-    const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
+    int idx = MatchVirtRuleA(lpFileName);
+    const char* usePath = (idx >= 0) ? g_virtRules[idx].targetA : lpFileName;
     return g_origGetFileAttributesA(usePath);
 }
 
 DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR lpFileName) {
-    std::wstring redirected;
-    LPCWSTR usePath = ResolveVirtualRedirectW(lpFileName, redirected);
+    int idx = MatchVirtRuleW(lpFileName);
+    LPCWSTR usePath = (idx >= 0) ? g_virtRules[idx].targetW : lpFileName;
     return g_origGetFileAttributesW(usePath);
 }
 
 BOOL WINAPI Hook_GetFileAttributesExA(LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
-    std::string redirected;
-    const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
+    int idx = MatchVirtRuleA(lpFileName);
+    const char* usePath = (idx >= 0) ? g_virtRules[idx].targetA : lpFileName;
     return g_origGetFileAttributesExA(usePath, fInfoLevelId, lpFileInformation);
 }
 
 BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
-    std::wstring redirected;
-    LPCWSTR usePath = ResolveVirtualRedirectW(lpFileName, redirected);
+    int idx = MatchVirtRuleW(lpFileName);
+    LPCWSTR usePath = (idx >= 0) ? g_virtRules[idx].targetW : lpFileName;
     return g_origGetFileAttributesExW(usePath, fInfoLevelId, lpFileInformation);
+}
+
+void FlushVirtualRedirectLogs() {
+    int count = g_virtRuleCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; ++i) {
+        uint32_t h = g_virtRules[i].hits.load(std::memory_order_relaxed);
+        if (h > 0 && !g_virtRules[i].logged.exchange(true)) {
+            AdapterLog(std::string("[Stream] Redirected '") + g_virtRules[i].suffix + "' -> " +
+                       g_virtRules[i].targetA + " (hits=" + std::to_string(h) + ")");
+        }
+    }
 }
 
 void InstallVirtualCacheRedirects(const std::string& cacheDir) {
@@ -1926,26 +1956,37 @@ void InstallVirtualCacheRedirects(const std::string& cacheDir) {
     }
 
     std::pair<const char*, const char*> mappings[] = {
-        {"\\common\\data\\vehicles.ide", "vehicles.ide"},
-        {"\\common\\data\\handling.dat", "handling.dat"},
-        {"\\common\\data\\carcols.dat", "carcols.dat"},
-        {"\\common\\data\\images.txt", "images.txt"},
-        {"\\pc\\models\\cdimages\\fourm_addons.img", "fourm_addons.img"},
+        {"common\\data\\vehicles.ide", "vehicles.ide"},
+        {"common\\data\\handling.dat", "handling.dat"},
+        {"common\\data\\carcols.dat", "carcols.dat"},
+        {"common\\data\\images.txt", "images.txt"},
+        {"pc\\models\\cdimages\\fourm_addons.img", "fourm_addons.img"},
     };
-    size_t added = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_virtPathMutex);
-        g_virtPathOverrides.clear();
-        for (const auto& [suffix, fname] : mappings) {
-            std::filesystem::path target = mergedDir / fname;
-            if (std::filesystem::exists(target, ec) && std::filesystem::file_size(target, ec) > 0) {
-                g_virtPathOverrides[suffix] = target.string();
-                ++added;
-            }
-        }
+    int added = 0;
+    g_virtRuleCount.store(0, std::memory_order_release);
+    for (const auto& [suffix, fname] : mappings) {
+        std::filesystem::path target = mergedDir / fname;
+        uint64_t fsz = std::filesystem::file_size(target, ec);
+        if (ec || !std::filesystem::exists(target, ec) || fsz == 0) continue;
+        std::string ta = target.string();
+        std::wstring tw = target.wstring();
+        if (ta.size() >= MAX_PATH || tw.size() >= MAX_PATH) continue;
+        auto& rule = g_virtRules[added];
+        std::memset(rule.suffix, 0, sizeof(rule.suffix));
+        std::memset(rule.targetA, 0, sizeof(rule.targetA));
+        std::memset(rule.targetW, 0, sizeof(rule.targetW));
+        rule.suffixLen = std::strlen(suffix);
+        std::memcpy(rule.suffix, suffix, rule.suffixLen);
+        std::memcpy(rule.targetA, ta.c_str(), ta.size() + 1);
+        std::memcpy(rule.targetW, tw.c_str(), (tw.size() + 1) * sizeof(wchar_t));
+        rule.hits.store(0, std::memory_order_relaxed);
+        rule.logged.store(false, std::memory_order_relaxed);
+        ++added;
     }
+    g_virtRuleCount.store(added, std::memory_order_release);
+
     if (added == 0 || g_virtPathHooksInstalled) {
-        AdapterLog("[Stream] Virtual cache redirect skipped: added=" + std::to_string(added) +
+        AdapterLog("[Stream] Virtual cache redirect updated: added=" + std::to_string(added) +
                    " installed=" + std::to_string(g_virtPathHooksInstalled));
         return;
     }
@@ -1978,7 +2019,7 @@ void InstallVirtualCacheRedirects(const std::string& cacheDir) {
         MH_EnableHook(pGAXW);
     }
     g_virtPathHooksInstalled = true;
-    AdapterLog("[Stream] Virtual cache redirects active for " + std::to_string(added) +
+    AdapterLog("[Stream] Virtual cache redirects active (lock-free) for " + std::to_string(added) +
                " addon files from " + mergedDir.string() + " (GTA IV game folder untouched)");
 }
 
@@ -2040,6 +2081,41 @@ void TryRegisterEarlyCacheFromConnectJson() {
     if (!cacheDir.empty()) {
         InstallVirtualCacheRedirects(cacheDir);
         GTAIVAdapter::RegisterStreamedAssets(cacheDir);
+    }
+}
+
+uintptr_t g_atPoolRetAddr = 0;
+
+int __cdecl ShouldDoubleAtPoolSize(const char* name) {
+    if (!name) return 0;
+    return (std::strcmp(name, "VehicleStruct") == 0 ||
+            std::strcmp(name, "Task") == 0 ||
+            std::strcmp(name, "TxdStore") == 0 ||
+            std::strcmp(name, "BoundsStore") == 0 ||
+            std::strcmp(name, "DrawblDictStore") == 0 ||
+            std::strcmp(name, "PhysicsStore") == 0 ||
+            std::strcmp(name, "EntryInfoNodes") == 0 ||
+            std::strcmp(name, "PtrNode Double") == 0) ? 1 : 0;
+}
+
+void __declspec(naked) Hook_atPool_Ctor() {
+    __asm {
+        mov ecx, [esp + 16]
+        push eax
+        push edx
+        push ecx
+        call ShouldDoubleAtPoolSize
+        add esp, 4
+        test eax, eax
+        pop edx
+        pop eax
+        jz short no_dbl
+        shl edi, 1
+    no_dbl:
+        mov ecx, edi
+        imul ecx, eax
+        push ecx
+        jmp dword ptr [g_atPoolRetAddr]
     }
 }
 
@@ -2331,7 +2407,127 @@ void GTAIVAdapter::ApplyEarlyPatches() {
     patchPoolImm32(0x8796D5, 16000, 28000);  // EntryInfoNodes: 16000 -> 28000
     patchPoolImm32(0x872F95, 4760,  8192);   // phInstGta: 4760 -> 8192
     patchPoolImm32(0x872FD8, 1004,  2048);   // fragInstGta: 1004 -> 2048
-    AdapterLog("[Adapter] Expanded GTAIV 1.0.7.0 streaming & entity pools (" + std::to_string(poolExpanded) + "/9)");
+
+    // Expand all 24 CModelInfoStore::ms_* CDataStore limits (Store[4] = ms_vehicleModels: 205 -> 410).
+    struct CDataStoreRaw {
+        uint32_t nSize;
+        uint32_t nAllocated;
+        uint32_t pData;
+    };
+    const auto* storeRef = reinterpret_cast<const uint8_t*>(base + 0x58B11F);
+    if (storeRef[0] == 0x8B && storeRef[1] == 0xC8 && storeRef[7] == 0xB9) {
+        uint32_t storeArrPtr = 0;
+        std::memcpy(&storeArrPtr, storeRef + 8, 4);
+        auto* stores = reinterpret_cast<CDataStoreRaw*>(static_cast<uintptr_t>(storeArrPtr));
+        if (stores && stores[4].nSize == 205 && stores[4].nAllocated == 0) {
+            for (int i = 0; i < 24; ++i) {
+                stores[i].nSize *= 2;
+            }
+            ++poolExpanded;
+        }
+    }
+
+    // Inline hook on atPool constructor (1.0.7.0 RVA 0x872F1C: 8B CF 0F AF C8 51) to double key streaming pools.
+    auto* atPoolSite = reinterpret_cast<uint8_t*>(base + 0x872F1C);
+    if (!g_atPoolRetAddr &&
+        atPoolSite[0] == 0x8B && atPoolSite[1] == 0xCF &&
+        atPoolSite[2] == 0x0F && atPoolSite[3] == 0xAF &&
+        atPoolSite[4] == 0xC8 && atPoolSite[5] == 0x51) {
+        g_atPoolRetAddr = base + 0x872F22;
+        DWORD prot = 0;
+        if (VirtualProtect(atPoolSite, 6, PAGE_EXECUTE_READWRITE, &prot)) {
+            intptr_t rel = reinterpret_cast<intptr_t>(&Hook_atPool_Ctor) - (reinterpret_cast<intptr_t>(atPoolSite) + 5);
+            atPoolSite[0] = 0xE9;
+            std::memcpy(atPoolSite + 1, &rel, 4);
+            atPoolSite[5] = 0x90;
+            VirtualProtect(atPoolSite, 6, prot, &prot);
+            ++poolExpanded;
+        }
+    }
+
+    // Expand aHandlingLines (160 -> 320 standard, 40 -> 80 bike/flying/boat) by relocating all 35 .text xrefs cleanly.
+    const auto* limSite = reinterpret_cast<const uint8_t*>(base + 0x940EA6);
+    if (limSite[0] == 0xBE && limSite[1] == 0x9F && limSite[2] == 0x00 && limSite[3] == 0x00 && limSite[4] == 0x00) {
+        const uint32_t oldStd = static_cast<uint32_t>(base + 0x11E3BF0);
+        const uint32_t oldBike = oldStd + 0x110u * 160u;
+        const uint32_t oldFly = oldBike + 0x40u * 40u;
+        const uint32_t oldBoat = oldFly + 0x60u * 40u;
+        const uint32_t stdTargets[4] = {oldStd, oldStd + 0xF8u, oldStd + 0xFCu, oldStd + 0x100u};
+        const uint32_t bikeTargets[2] = {oldBike, oldBike + 0xFCu};
+
+        struct PatchRef { uint8_t* addr; uint32_t newVal; };
+        std::vector<PatchRef> stdRefs, bikeRefs, flyRefs, boatRefs;
+        auto* textBegin = reinterpret_cast<uint8_t*>(base + 0x1000);
+        auto* textEnd = reinterpret_cast<uint8_t*>(base + 0x94C000 - 4);
+        constexpr size_t totalBytes = (0x110u * 320u) + (0x40u * 80u) + (0x60u * 80u) + (0xE0u * 80u);
+        auto* newBuf = static_cast<uint8_t*>(VirtualAlloc(nullptr, totalBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (newBuf) {
+            const uint32_t newStd = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(newBuf));
+            const uint32_t newBike = newStd + 0x110u * 320u;
+            const uint32_t newFly = newBike + 0x40u * 80u;
+            const uint32_t newBoat = newFly + 0x60u * 80u;
+
+            for (uint8_t* p = textBegin; p <= textEnd; ++p) {
+                uint32_t val = 0;
+                std::memcpy(&val, p, 4);
+                for (int k = 0; k < 4; ++k) {
+                    if (val == stdTargets[k]) stdRefs.push_back({p, newStd + (stdTargets[k] - oldStd)});
+                }
+                for (int k = 0; k < 2; ++k) {
+                    if (val == bikeTargets[k]) bikeRefs.push_back({p, newBike + (bikeTargets[k] - oldBike)});
+                }
+                if (val == oldFly) flyRefs.push_back({p, newFly});
+                if (val == oldBoat) boatRefs.push_back({p, newBoat});
+            }
+
+            if (stdRefs.size() == 18 && bikeRefs.size() == 7 && flyRefs.size() == 5 && boatRefs.size() == 5) {
+                auto applyRefs = [](const std::vector<PatchRef>& refs) {
+                    for (const auto& r : refs) {
+                        DWORD pr = 0;
+                        if (VirtualProtect(r.addr, 4, PAGE_EXECUTE_READWRITE, &pr)) {
+                            std::memcpy(r.addr, &r.newVal, 4);
+                            VirtualProtect(r.addr, 4, pr, &pr);
+                        }
+                    }
+                };
+                applyRefs(stdRefs);
+                applyRefs(bikeRefs);
+                applyRefs(flyRefs);
+                applyRefs(boatRefs);
+
+                auto writeImm32 = [&](uintptr_t rva, uint32_t val) {
+                    auto* ptr = reinterpret_cast<uint8_t*>(base + rva);
+                    DWORD pr = 0;
+                    if (VirtualProtect(ptr, 4, PAGE_EXECUTE_READWRITE, &pr)) {
+                        std::memcpy(ptr, &val, 4);
+                        VirtualProtect(ptr, 4, pr, &pr);
+                    }
+                };
+                writeImm32(0x940EA7, 319); // BE 9F 00 00 00 -> 319 (320 standard handling entries)
+                for (uintptr_t rva : {uintptr_t(0x940EC7), uintptr_t(0x940EE7), uintptr_t(0x940F07)}) {
+                    auto* ptr = reinterpret_cast<uint8_t*>(base + rva);
+                    if (ptr[-1] == 0xBE || ptr[-1] == 0xBF || ptr[-1] == 0xBA) {
+                        uint32_t cur = 0;
+                        std::memcpy(&cur, ptr, 4);
+                        if (cur == 39) writeImm32(rva, 79);
+                    }
+                }
+                for (uintptr_t nRva : {uintptr_t(0x571C75), uintptr_t(0x571CD5), uintptr_t(0x571D35)}) {
+                    auto* ptr = reinterpret_cast<uint8_t*>(base + nRva);
+                    if (ptr[0] == 0x7D && VirtualProtect(ptr, 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                        ptr[0] = 0x90;
+                        ptr[1] = 0x90;
+                        VirtualProtect(ptr, 2, oldProt, &oldProt);
+                    }
+                }
+                ++poolExpanded;
+            } else {
+                VirtualFree(newBuf, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    AdapterLog("[Adapter] Expanded GTAIV 1.0.7.0 streaming, ModelInfo & handling pools (" + std::to_string(poolExpanded) + "/12)");
 }
 
 const char* GTAIVAdapter::GetCurrentSyncPhase() {
@@ -4930,7 +5126,11 @@ void GTAIVAdapter::OnGameTick() {
         }
     }
     static bool s_loggedFirst = false;
-    if (!s_loggedFirst) AdapterLog("[Adapter] First OnGameTick enter");
+    if (!s_loggedFirst) {
+        s_loggedFirst = true;
+        AdapterLog("[Adapter] First OnGameTick enter");
+    }
+    FlushVirtualRedirectLogs();
     std::function<void()> gameCb;
     {
         auto started=std::chrono::steady_clock::now();

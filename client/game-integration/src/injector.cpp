@@ -109,11 +109,17 @@ int wmain(int argc, wchar_t** argv) {
         }
         PROCESS_INFORMATION pi{};
         std::wstring cmd = L"\"" + launchGta.wstring() + L"\" " + extraArgs;
+        // Start LaunchGTAIV.exe suspended and inject FourMClient.dll into it as a LaunchHelper.
+        // Inside LaunchGTAIV.exe, FourMClient.dll hooks CreateProcessA/W so GTAIV.exe is created
+        // CREATE_SUSPENDED and receives FourMClient.dll BEFORE instruction #0 runs (essential for
+        // virtual common/data/images.txt, vehicles.ide, handling.dat, and pool expansion patches).
         if (!CreateProcessW(launchGta.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                            0, nullptr, workDir.c_str(), &si, &pi)) {
+                            CREATE_SUSPENDED, nullptr, workDir.c_str(), &si, &pi)) {
             std::wcerr << L"Failed to start LaunchGTAIV.exe: " << GetLastError() << L"\n";
             return 3;
         }
+        InjectDllIntoProcess(pi.hProcess, dllPath);
+        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
 
@@ -133,12 +139,29 @@ int wmain(int argc, wchar_t** argv) {
             return 7;
         }
 
+        // Ensure FourMClient.dll is present in case LaunchGTAIV skipped our CreateProcess hook.
         HANDLE hGta = OpenProcess(PROCESS_ALL_ACCESS, FALSE, gtaPid);
         if (!hGta) {
             std::wcerr << L"OpenProcess(GTAIV.exe) failed: " << GetLastError() << L"\n";
             return 8;
         }
-        bool ok = InjectDllIntoProcess(hGta, dllPath);
+        bool alreadyInjected = false;
+        std::wstring wantName = std::filesystem::path(dllPath).filename().wstring();
+        HANDLE modSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, gtaPid);
+        if (modSnap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W me{};
+            me.dwSize = sizeof(me);
+            if (Module32FirstW(modSnap, &me)) {
+                do {
+                    if (_wcsicmp(me.szModule, wantName.c_str()) == 0) {
+                        alreadyInjected = true;
+                        break;
+                    }
+                } while (Module32NextW(modSnap, &me));
+            }
+            CloseHandle(modSnap);
+        }
+        bool ok = alreadyInjected ? true : InjectDllIntoProcess(hGta, dllPath);
         CloseHandle(hGta);
         return ok ? 0 : 6;
     }
