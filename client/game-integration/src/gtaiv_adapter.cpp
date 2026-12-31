@@ -1784,6 +1784,113 @@ void RegisterStreamedAssetFile(const std::filesystem::path& filePath) {
     g_streamOverrides[base] = std::move(entry);
 }
 
+// Virtual file redirection: keeps GTA IV's game folder 100% untouched on disk by redirecting
+// common/data/{vehicles.ide,handling.dat,carcols.dat,images.txt} and pc/models/cdimages/fourm_addons.img
+// straight to <cacheDir>/_fourm_merged/* inside FourM's client cache.
+std::mutex g_virtPathMutex;
+std::unordered_map<std::string, std::string> g_virtPathOverrides;
+bool g_virtPathHooksInstalled = false;
+
+using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using GetFileAttributesAFn = DWORD(WINAPI*)(LPCSTR);
+using GetFileAttributesExAFn = BOOL(WINAPI*)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+
+CreateFileAFn g_origCreateFileA = nullptr;
+GetFileAttributesAFn g_origGetFileAttributesA = nullptr;
+GetFileAttributesExAFn g_origGetFileAttributesExA = nullptr;
+
+std::string NormalizeVirtSuffix(const char* path) {
+    if (!path || !*path) return {};
+    std::string s = path;
+    for (char& c : s) {
+        if (c == '/') c = '\\';
+        else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+const char* ResolveVirtualRedirect(const char* lpFileName, std::string& outBuf) {
+    if (!lpFileName || !*lpFileName) return lpFileName;
+    std::string norm = NormalizeVirtSuffix(lpFileName);
+    std::lock_guard<std::mutex> lk(g_virtPathMutex);
+    for (const auto& [suffix, target] : g_virtPathOverrides) {
+        if (norm.size() >= suffix.size() &&
+            norm.compare(norm.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            outBuf = target;
+            return outBuf.c_str();
+        }
+    }
+    return lpFileName;
+}
+
+HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                               LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
+                               DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+    std::string redirected;
+    const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
+    return g_origCreateFileA(usePath, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
+DWORD WINAPI Hook_GetFileAttributesA(LPCSTR lpFileName) {
+    std::string redirected;
+    const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
+    return g_origGetFileAttributesA(usePath);
+}
+
+BOOL WINAPI Hook_GetFileAttributesExA(LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
+    std::string redirected;
+    const char* usePath = ResolveVirtualRedirect(lpFileName, redirected);
+    return g_origGetFileAttributesExA(usePath, fInfoLevelId, lpFileInformation);
+}
+
+void InstallVirtualCacheRedirects(const std::string& cacheDir) {
+    if (cacheDir.empty()) return;
+    std::error_code ec;
+    std::filesystem::path mergedDir = std::filesystem::path(cacheDir) / "_fourm_merged";
+    if (!std::filesystem::exists(mergedDir, ec) || !std::filesystem::is_directory(mergedDir, ec)) return;
+
+    std::pair<const char*, const char*> mappings[] = {
+        {"\\common\\data\\vehicles.ide", "vehicles.ide"},
+        {"\\common\\data\\handling.dat", "handling.dat"},
+        {"\\common\\data\\carcols.dat", "carcols.dat"},
+        {"\\common\\data\\images.txt", "images.txt"},
+        {"\\pc\\models\\cdimages\\fourm_addons.img", "fourm_addons.img"},
+    };
+    size_t added = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_virtPathMutex);
+        g_virtPathOverrides.clear();
+        for (const auto& [suffix, fname] : mappings) {
+            std::filesystem::path target = mergedDir / fname;
+            if (std::filesystem::exists(target, ec) && std::filesystem::file_size(target, ec) > 0) {
+                g_virtPathOverrides[suffix] = target.string();
+                ++added;
+            }
+        }
+    }
+    if (added == 0 || g_virtPathHooksInstalled) return;
+
+    MH_Initialize();
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (!k32) return;
+    if (auto* pCF = reinterpret_cast<void*>(GetProcAddress(k32, "CreateFileA"))) {
+        MH_CreateHook(pCF, reinterpret_cast<void*>(&Hook_CreateFileA), reinterpret_cast<void**>(&g_origCreateFileA));
+        MH_EnableHook(pCF);
+    }
+    if (auto* pGA = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesA"))) {
+        MH_CreateHook(pGA, reinterpret_cast<void*>(&Hook_GetFileAttributesA), reinterpret_cast<void**>(&g_origGetFileAttributesA));
+        MH_EnableHook(pGA);
+    }
+    if (auto* pGAX = reinterpret_cast<void*>(GetProcAddress(k32, "GetFileAttributesExA"))) {
+        MH_CreateHook(pGAX, reinterpret_cast<void*>(&Hook_GetFileAttributesExA), reinterpret_cast<void**>(&g_origGetFileAttributesExA));
+        MH_EnableHook(pGAX);
+    }
+    g_virtPathHooksInstalled = true;
+    AdapterLog("[Stream] Virtual cache redirects active for " + std::to_string(added) +
+               " addon files (GTA IV game folder untouched)");
+}
+
 void TryRegisterEarlyCacheFromConnectJson() {
     wchar_t exePath[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
@@ -1810,6 +1917,7 @@ void TryRegisterEarlyCacheFromConnectJson() {
         }
     }
     if (!cacheDir.empty()) {
+        InstallVirtualCacheRedirects(cacheDir);
         GTAIVAdapter::RegisterStreamedAssets(cacheDir);
     }
 }

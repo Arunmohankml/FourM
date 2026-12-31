@@ -1099,6 +1099,23 @@ void BuildAddonStreamingFromCache(const std::string& gtaPath, const fs::path& ca
         }
     }
 
+    // Write merged images.txt strictly inside client cache (mounts fourm_addons.img via FourMClient virtual redirect).
+    if (!validAssets.empty()) {
+        fs::path stockImgTxt = stockDataDir / "images.txt";
+        fs::path mergedImgTxt = mergedDir / "images.txt";
+        if (fs::exists(stockImgTxt, ec)) {
+            std::string imgTxt = readAllText(stockImgTxt);
+            if (imgTxt.find("fourm_addons") == std::string::npos) {
+                std::string anchor = "platformimg:/models/cdimages/vehicles\t0";
+                size_t p = imgTxt.find(anchor);
+                if (p != std::string::npos) {
+                    imgTxt.insert(p + anchor.size(), "\r\nplatformimg:/models/cdimages/fourm_addons\t0");
+                }
+            }
+            writeText(mergedImgTxt, imgTxt);
+        }
+    }
+
     rt.AppendLog("[AddonStream] Cached in " + mergedDir.string() +
                  " (GTA IV untouched) ide=" + std::to_string(mergedIde) +
                  " handling=" + std::to_string(mergedHandling) +
