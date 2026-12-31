@@ -1222,12 +1222,34 @@ void StartPreloadThread() {
     g_rt->gtaPreloading.store(true);
     g_rt->AppendLog("Preloading GTA IV in background...");
 
+    std::string defaultCacheDir;
+    {
+        wchar_t selfBuf[MAX_PATH] = {};
+        DWORD nSelf = GetModuleFileNameW(nullptr, selfBuf, MAX_PATH);
+        fs::path cBase = (nSelf > 0 ? fs::path(selfBuf).parent_path() : fs::current_path()) / "cache";
+        std::error_code ec;
+        for (const auto& rec : g_rt->cfg.recents) {
+            std::string safe = rec;
+            for (char& ch : safe) if (ch == ':' || ch == '/' || ch == '\\') ch = '_';
+            fs::path cand = cBase / safe;
+            if (fs::is_directory(cand / "_fourm_merged", ec)) { defaultCacheDir = cand.string(); break; }
+        }
+        if (defaultCacheDir.empty() && fs::is_directory(cBase, ec)) {
+            for (const auto& ent : fs::directory_iterator(cBase, ec)) {
+                if (ent.is_directory(ec) && fs::is_directory(ent.path() / "_fourm_merged", ec)) {
+                    defaultCacheDir = ent.path().string();
+                    break;
+                }
+            }
+        }
+    }
+
     nlohmann::json preloadCfg = {
         {"host", "127.0.0.1"},
         {"port", 30120},
         {"nickname", nick},
         {"password", ""},
-        {"cacheDir", ""},
+        {"cacheDir", defaultCacheDir},
         {"autoConnect", false},
         {"preloadMode", true}
     };
@@ -1834,12 +1856,31 @@ int main(int argc, char** argv) {
     {
         auto gta = AutoDetectGtaIV(rt.cfg.gtaPath);
         if (gta.found && gta.compatible) {
+            std::string defaultCacheDir;
+            {
+                fs::path cBase = exeDir / "cache";
+                std::error_code ec;
+                for (const auto& rec : rt.cfg.recents) {
+                    std::string safe = rec;
+                    for (char& ch : safe) if (ch == ':' || ch == '/' || ch == '\\') ch = '_';
+                    fs::path cand = cBase / safe;
+                    if (fs::is_directory(cand / "_fourm_merged", ec)) { defaultCacheDir = cand.string(); break; }
+                }
+                if (defaultCacheDir.empty() && fs::is_directory(cBase, ec)) {
+                    for (const auto& ent : fs::directory_iterator(cBase, ec)) {
+                        if (ent.is_directory(ec) && fs::is_directory(ent.path() / "_fourm_merged", ec)) {
+                            defaultCacheDir = ent.path().string();
+                            break;
+                        }
+                    }
+                }
+            }
             nlohmann::json initCfg = {
                 {"host", "127.0.0.1"},
                 {"port", 30120},
                 {"nickname", rt.cfg.nickname},
                 {"password", ""},
-                {"cacheDir", ""},
+                {"cacheDir", defaultCacheDir},
                 {"autoConnect", false},
                 {"preloadMode", true},
                 {"launcherUiUrl", url}
